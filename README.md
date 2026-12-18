@@ -4,6 +4,14 @@ CuePilot is an on-device billiards companion for iPhone and Mac. It analyzes a
 visible 8-ball table, recommends a legal shot, and presents aim and power
 guidance while the player remains in control.
 
+## Windows
+
+CuePilot for Windows reads a pool game window on your PC and draws the shot
+over it live: aim line, ghost ball, object-ball path and cushion bounces. It
+learns each game's bounce and contact behaviour from your own shots. See
+[Apps/Windows](Apps/Windows/README.md) for setup and
+[accuracy numbers](Apps/Windows/ACCURACY.md).
+
 ## Features
 
 - Screenshot analysis with editable table corners, pockets, balls, and
@@ -104,6 +112,7 @@ navigation and privacy journeys.
 | `Extensions/BroadcastUpload` | ReplayKit Broadcast Upload Extension |
 | `Apps/iOS/AppIntents` | App Intents and Shortcuts |
 | `Apps/macOS/CuePilotMac` | ScreenCaptureKit capture and click-through overlay |
+| `Apps/Windows` | Windows app: window capture, detection, live overlay, benchmarks |
 | `Sources/CueVision` | Table, ball, cue, power, and UI-state analysis |
 | `Sources/CueGeometry` | Canonical coordinates and billiards geometry |
 | `Sources/CuePhysics` | Collision and trajectory modeling |

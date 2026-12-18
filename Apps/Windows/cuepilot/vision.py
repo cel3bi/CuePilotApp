@@ -1,0 +1,1157 @@
+"""Screen-pixel analysis: table, cushions, pockets, balls, cue and aim.
+
+Everything works in image pixels of the captured frame (BGR uint8). The
+table detector returns a Table (cushion-nose quad + homography); the ball
+detector refines centres to sub-pixel accuracy; the aim detector reads the
+cue stick and/or the game's own guide line.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from .geometry import Pocket, Table, default_pockets, table_from_quad
+
+# ----------------------------------------------------------------- models
+
+
+@dataclass
+class Felt:
+    chroma: np.ndarray      # (r, g) chromaticity of the bed cloth
+    sigma: float            # chroma spread
+    brightness: float       # median B+G+R of the bed
+    lab: np.ndarray         # median Lab of the bed
+
+
+@dataclass
+class Ball:
+    center: np.ndarray      # image px
+    radius: float           # image px
+    kind: str = "ball"      # cue | eight | solid | stripe | ball
+    white: float = 0.0
+    dark: float = 0.0
+    fit_rms: float = 0.0
+    rays: int = 0
+
+
+@dataclass
+class Aim:
+    angle: float            # image radians, direction the cue ball will travel
+    source: str             # stick | guide | stick+guide
+    confidence: float
+    stick_tip: np.ndarray | None = None
+    length: float = 0.0
+
+
+@dataclass
+class Scene:
+    table: Table | None
+    felt: Felt | None = None
+    balls: list[Ball] = field(default_factory=list)
+    cue_index: int | None = None
+    aim: Aim | None = None
+    timings: dict = field(default_factory=dict)
+
+    @property
+    def cue_ball(self) -> Ball | None:
+        return None if self.cue_index is None else self.balls[self.cue_index]
+
+
+# ----------------------------------------------------------- table finding
+
+
+def _chroma(img: np.ndarray):
+    f = img.astype(np.float32)
+    s = f.sum(axis=2) + 1.0
+    return f[..., 2] / s, f[..., 1] / s, s
+
+
+def find_felt_region(img: np.ndarray):
+    """Return (mask_small, scale, felt-colour Lab) of the most table-like
+    uniform colour region, or None."""
+    h, w = img.shape[:2]
+    s = 480.0 / max(h, w)
+    small = cv2.resize(img, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+    sh, sw = small.shape[:2]
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+    feat = (lab * np.array([0.35, 1.0, 1.0], np.float32)).reshape(-1, 3)
+    rng = np.random.default_rng(7)
+    sample = feat[rng.choice(len(feat), min(len(feat), 12000), replace=False)]
+    k = 8
+    _, _, centers = cv2.kmeans(sample, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.5),
+                               2, cv2.KMEANS_PP_CENTERS)
+    d = ((feat[:, None, :] - centers[None]) ** 2).sum(-1)
+    labels = d.argmin(1).reshape(sh, sw)
+    best = None
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    ko = max(5, int(0.025 * min(sh, sw)) | 1)
+    kopen = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ko, ko))
+    chroma_ab = lab[..., 1:3]
+    for c in range(k):
+        m = (labels == c).astype(np.uint8)
+        if m.sum() < 0.02 * sh * sw:
+            continue
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kern)
+        n, cc, st, _ = cv2.connectedComponentsWithStats(m, connectivity=4)
+        if n < 2:
+            continue
+        seed = (cc == 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))).astype(np.uint8)
+        # regrow by chroma so a vignette split by k-means rejoins the bed
+        pix = lab[seed > 0]
+        med = np.median(pix, axis=0)
+        dab0 = np.hypot(pix[:, 1] - med[1], pix[:, 2] - med[2])
+        tol = float(np.clip(3.0 * 1.4826 * np.median(dab0), 6.0, 14.0))
+        dab = np.hypot(chroma_ab[..., 0] - med[1], chroma_ab[..., 1] - med[2])
+        dl = lab[..., 0] - med[0]
+        grow = ((dab < tol) & (dl > -55) & (dl < 40)).astype(np.uint8)
+        grow = cv2.morphologyEx(grow, cv2.MORPH_CLOSE, kern)
+        # cut thin attachments (cue sticks, lines, bars) before judging the shape
+        grow = cv2.morphologyEx(grow, cv2.MORPH_OPEN, kopen)
+        n, cc, st, _ = cv2.connectedComponentsWithStats(grow, connectivity=4)
+        if n < 2:
+            continue
+        overlap = np.bincount(cc[seed > 0].ravel(), minlength=n)
+        overlap[0] = 0
+        i = int(np.argmax(overlap))
+        if i == 0:
+            continue
+        comp = (cc == i).astype(np.uint8)
+        cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cnt = max(cnts, key=cv2.contourArea)
+        filled = cv2.contourArea(cnt)
+        if filled < 0.03 * sh * sw:
+            continue
+        (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+        if min(rw, rh) < 8:
+            continue
+        rect_fill = filled / (rw * rh)
+        ar = max(rw, rh) / min(rw, rh)
+        ar_score = np.exp(-0.5 * ((ar - 2.0) / 0.4) ** 2)
+        own = st[i, cv2.CC_STAT_AREA] / filled
+        x, y, bw, bh = st[i, :4]
+        touches = (x <= 1) + (y <= 1) + (x + bw >= sw - 1) + (y + bh >= sh - 1)
+        # a table sits inside the window with rails around it; the backdrop touches the edges
+        edge_pen = (1.0, 0.5, 0.06, 0.02, 0.01)[int(touches)]
+        score = filled * rect_fill ** 3 * ar_score * min(1.0, own / 0.6) * edge_pen
+        chroma = np.hypot(med[1] - 128, med[2] - 128)
+        score *= 0.6 + 0.4 * min(1.0, chroma / 20.0)
+        if best is None or score > best[0]:
+            best = (score, comp, med)
+    if best is None:
+        return None
+    _, comp, med = best
+    return comp, s, med
+
+
+def _fit_line_ransac(pts: np.ndarray, tol: float, iters: int = 200, rng=None, min_frac: float = 0.35):
+    rng = rng or np.random.default_rng(3)
+    n = len(pts)
+    if n < 4:
+        return None
+    best_in = None
+    for _ in range(iters):
+        i, j = rng.choice(n, 2, replace=False)
+        d = pts[j] - pts[i]
+        nd = np.linalg.norm(d)
+        if nd < 1e-6:
+            continue
+        nrm = np.array([-d[1], d[0]]) / nd
+        res = np.abs((pts - pts[i]) @ nrm)
+        inl = res < tol
+        if best_in is None or inl.sum() > best_in.sum():
+            best_in = inl
+    if best_in is None or best_in.sum() < max(4, min_frac * n):
+        return None
+    p = pts[best_in]
+    c = p.mean(axis=0)
+    _, _, vt = np.linalg.svd(p - c)
+    return c, vt[0], best_in.mean()
+
+
+def _intersect(l1, l2):
+    (p, d), (q, e) = l1, l2
+    A = np.array([d, -e]).T
+    if abs(np.linalg.det(A)) < 1e-9:
+        return None
+    t = np.linalg.solve(A, q - p)
+    return p + t[0] * d
+
+
+def _bilinear(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    return cv2.remap(img, xs.astype(np.float32), ys.astype(np.float32), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+
+
+def find_cushion_lines(img: np.ndarray, rough: np.ndarray, lab_full: np.ndarray, bed_lab: np.ndarray):
+    """Refine each side of a rough felt quad to the cushion nose.
+
+    Scans inward-normal profiles and takes the first sharp colour step met
+    when walking from the bed outwards.
+    """
+    q = rough
+    c = q.mean(axis=0)
+    short = min(np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[2] - q[1]))
+    lines = []
+    span_in = 0.14 * short
+    span_out = 0.05 * short
+    step = 0.5
+    offs = np.arange(-span_in, span_out, step)
+    strip = np.arange(-2.0, 2.01, 1.0)
+    for i in range(4):
+        a, b = q[i], q[(i + 1) % 4]
+        side = b - a
+        slen = np.linalg.norm(side)
+        u = side / slen
+        nrm = np.array([-u[1], u[0]])
+        if (c - a) @ nrm > 0:
+            nrm = -nrm  # outward
+        long_side = slen > 1.4 * short
+        if long_side:
+            ts = np.r_[np.linspace(0.12, 0.40, 14), np.linspace(0.60, 0.88, 14)]
+        else:
+            ts = np.linspace(0.22, 0.78, 20)
+        pts = []
+        bases = a[None, :] + side[None, :] * ts[:, None]
+        # (samples, strip, offsets, 2): a strip of 5 parallel profiles per sample
+        P = (bases[:, None, None, :] + offs[None, None, :, None] * nrm + strip[None, :, None, None] * u)
+        ns = len(ts)
+        flat = P.reshape(ns * len(strip), len(offs), 2)
+        allprof = _bilinear(lab_full, flat[..., 0], flat[..., 1]).reshape(ns, len(strip), len(offs), 3).mean(axis=1)
+        for t, base, prof in zip(ts, bases, allprof):
+            k = 3
+            cs = np.cumsum(np.r_[np.zeros((1, 3)), prof], axis=0)
+            m = len(prof)
+            idx = np.arange(k, m - k)
+            inner = (cs[idx] - cs[idx - k]) / k
+            outer = (cs[idx + k] - cs[idx]) / k
+            stepmag = np.linalg.norm(outer - inner, axis=1)
+            # noise from the inner bed part of the profile
+            ref = stepmag[: max(5, len(stepmag) // 3)]
+            noise = np.median(ref) + 1.4826 * np.median(np.abs(ref - np.median(ref)))
+            thr = max(7.0, 3.5 * noise)
+            # the nose: the first sharp step out of the bed cloth that does not
+            # come back to bed cloth right after it (a cue or a line lying on the
+            # bed has bed on both sides; the cushion/rail does not)
+            bed_in = np.linalg.norm((inner - bed_lab) * np.array([0.5, 1, 1]), axis=1) < 22
+            strong = stepmag > thr
+            look = max(6, int(0.15 * short / step))
+            j = None
+            run_start = None
+            for jj in np.nonzero(strong & bed_in)[0]:
+                if run_start is not None and jj == run_start[1] + 1:
+                    run_start = (run_start[0], jj)
+                    continue
+                run_start = (jj, jj)
+                # cloth colour just before this edge, clear of the edge's own blur
+                r1 = max(1, idx[jj] - 2 * k)
+                ref_in = np.median(prof[max(0, r1 - 12):r1], axis=0)
+                a0 = idx[jj] + k + 2
+                seg = prof[a0:a0 + look]
+                if len(seg) >= 6:
+                    cs2 = np.cumsum(np.r_[np.zeros((1, 3)), seg], axis=0)
+                    win = (cs2[6:] - cs2[:-6]) / 6
+                    back = np.linalg.norm((win - ref_in) * np.array([0.5, 1, 1]), axis=1) < 7
+                    # must stay bed-like for a while: colour blends across an
+                    # edge pass briefly through bed-like values
+                    run = np.convolve(back.astype(int), np.ones(8, int), mode="valid")
+                    if len(run) and run.max() >= 8:
+                        continue
+                j = jj
+                break
+            if j is None:
+                continue
+            # peak of this step only (a thin highlight strip can sit right beside it):
+            # climb while rising, at most 2k samples
+            j0 = j
+            while j + 1 < len(stepmag) and j + 1 <= j0 + 2 * k and stepmag[j + 1] >= stepmag[j]:
+                j += 1
+            # sub-sample: parabola on stepmag at a true local maximum only
+            frac = 0.0
+            if 0 < j < len(stepmag) - 1:
+                y0, y1, y2 = stepmag[j - 1], stepmag[j], stepmag[j + 1]
+                den = y0 - 2 * y1 + y2
+                if den < -1e-9:
+                    frac = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))
+            off = offs[idx[j]] + (frac - 0.5) * step  # boundary sits between samples
+            pts.append(base + nrm * off)
+        if len(pts) < 6:
+            return None
+        P = np.array(pts)
+        # candidate lines: up to three RANSAC lines, each with real support
+        cands = []
+        rest = P
+        for _ in range(3):
+            if len(rest) < max(4, 0.2 * len(P)):
+                break
+            f_ = _fit_line_ransac(rest, tol=1.5, min_frac=max(0.2 * len(P) / len(rest), 0.2))
+            if f_ is None:
+                break
+            nrm_f = np.array([-f_[1][1], f_[1][0]])
+            inl = np.abs((rest - f_[0]) @ nrm_f) <= 1.5
+            cands.append((f_[0], f_[1], inl.sum() / len(P)))
+            rest = rest[~inl]
+        # the nose runs along the rough side; anything straight on the cloth along
+        # the rail (a cue) is further in: take the outermost well-supported line
+        cands = [cd for cd in cands if abs(cd[1] @ u) > np.cos(np.radians(4))]
+        if not cands:
+            return None
+        fit = max(cands, key=lambda cd: (cd[0] - a) @ nrm if cd[2] >= 0.2 else -1e9)
+        lines.append((fit[0], fit[1], fit[2]))
+    quad = []
+    for i in range(4):
+        p = _intersect(lines[i - 1][:2], lines[i][:2])
+        if p is None:
+            return None
+        quad.append(p)
+    # corner i is shared by side i-1 and side i -> quad[i] matches rough[i]
+    return np.array(quad), [l[2] for l in lines]
+
+
+def detect_pockets(img: np.ndarray, table: Table, bright: float) -> None:
+    """Locate the dark pocket holes around the cushion quad; updates table.pockets."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    L, W, R = table.L, table.W, table.R
+    h, w = gray.shape
+    px = table.px_per_unit((L / 2, W / 2))
+    dark_thr = min(70.0, 0.4 * bright / 3.0)
+    out = []
+    for pk in default_pockets(L, W, R):
+        exp_img = table.to_img(pk.center)
+        rad = 0.07 * W * px
+        x0, y0 = int(max(0, exp_img[0] - rad)), int(max(0, exp_img[1] - rad))
+        x1, y1 = int(min(w, exp_img[0] + rad)), int(min(h, exp_img[1] + rad))
+        if x1 - x0 < 5 or y1 - y0 < 5:
+            out.append(pk)
+            continue
+        roi = gray[y0:y1, x0:x1]
+        m = (roi < dark_thr).astype(np.uint8)
+        n, cc, st, cen = cv2.connectedComponentsWithStats(m)
+        best = None
+        for j in range(1, n):
+            area = st[j, cv2.CC_STAT_AREA]
+            if area < 0.5 * (R * px) ** 2:
+                continue
+            ctr = cen[j] + (x0, y0)
+            dist = np.linalg.norm(ctr - exp_img)
+            if dist > rad:
+                continue
+            sc = area / (1 + dist)
+            if best is None or sc > best[0]:
+                best = (sc, j, area)
+        if best is None:
+            out.append(pk)
+            continue
+        _, j, area = best
+        comp = (cc == j).astype(np.uint8)
+        cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        (cx, cy), rr = cv2.minEnclosingCircle(max(cnts, key=cv2.contourArea))
+        eq = np.sqrt(area / np.pi)
+        r_img = 0.5 * (rr + eq)
+        ctr_t = table.to_table(np.array([cx + x0, cy + y0]))
+        r_t = r_img / px
+        # sanity: pocket radius between 0.8R and 3.5R
+        if not (0.8 * R < r_t < 3.5 * R):
+            out.append(pk)
+            continue
+        out.append(Pocket(pk.id, ctr_t, r_t * 0.92, True))
+    table.pockets = out
+
+
+@dataclass
+class TableFix:
+    table: Table
+    felt: Felt
+    rough: np.ndarray
+    side_support: list
+    confidence: float
+
+
+def detect_table(img: np.ndarray) -> TableFix | None:
+    found = find_felt_region(img)
+    if found is None:
+        return None
+    comp, s, _ = found
+    cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cnt = max(cnts, key=cv2.contourArea).astype(np.float32) / s
+    rough = cv2.boxPoints(cv2.minAreaRect(cnt))
+    from .geometry import order_quad
+    rough = order_quad(rough.astype(float))
+    # bed colour from the inner 60% of the rough quad
+    lab_full = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    ctr = rough.mean(axis=0)
+    inner = ctr + 0.6 * (rough - ctr)
+    mask = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillConvexPoly(mask, inner.round().astype(np.int32), 1)
+    pix = lab_full[mask > 0]
+    med = np.median(pix, axis=0)
+    dist = np.linalg.norm((pix - med) * (0.5, 1, 1), axis=1)
+    keep = dist < max(8.0, 3 * np.median(dist))
+    bed_lab = np.median(pix[keep], axis=0)
+    res = find_cushion_lines(img, rough, lab_full, bed_lab)
+    if res is None:
+        return None
+    quad, support = res
+    table = table_from_quad(quad)
+    if not (1.5 < table.L / table.W < 2.6):
+        return None
+    # felt chroma model
+    bgr = img[mask > 0].astype(np.float32)[keep]
+    ssum = bgr.sum(axis=1) + 1
+    ch = np.c_[bgr[:, 2] / ssum, bgr[:, 1] / ssum]
+    cmed = np.median(ch, axis=0)
+    cd = np.linalg.norm(ch - cmed, axis=1)
+    # floor: a faint UI tint on the cloth must not count as "not felt"
+    sigma = max(0.02, 1.4826 * np.median(cd))
+    felt = Felt(cmed, float(sigma), float(np.median(ssum)), bed_lab)
+    conf = float(np.clip(np.mean(support), 0, 1))
+    return TableFix(table, felt, rough, support, conf)
+
+
+# -------------------------------------------------------------------- balls
+
+
+def nonfelt_map(roi: np.ndarray, felt: Felt, local_bright: np.ndarray) -> np.ndarray:
+    r, g, s = _chroma(roi)
+    dc = np.hypot(r - felt.chroma[0], g - felt.chroma[1]) / felt.sigma
+    br = s / local_bright
+    sc = np.clip((dc - 3.0) / 3.0, 0, 1)
+    hi = np.clip((br - 1.3) / 0.35, 0, 1)
+    lo = np.clip((0.42 - br) / 0.2, 0, 1)
+    return np.maximum(np.maximum(sc, hi), lo).astype(np.float32)
+
+
+def _local_brightness(roi: np.ndarray, felt: Felt, sigma_px: float) -> np.ndarray:
+    h, w = roi.shape[:2]
+    f = 4
+    small = cv2.resize(roi, (max(1, w // f), max(1, h // f)), interpolation=cv2.INTER_AREA)
+    r, g, s = _chroma(small)
+    dc = np.hypot(r - felt.chroma[0], g - felt.chroma[1]) / felt.sigma
+    m = ((dc < 3) & (s > 0.45 * felt.brightness) & (s < 1.5 * felt.brightness)).astype(np.float32)
+    sg = max(1.0, sigma_px / f)
+    num = cv2.GaussianBlur(s * m, (0, 0), sg)
+    den = cv2.GaussianBlur(m, (0, 0), sg)
+    lb = np.where(den > 0.05, num / np.maximum(den, 1e-6), felt.brightness)
+    return cv2.resize(lb.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _estimate_radius(mask: np.ndarray, L_px: float, S: np.ndarray | None = None,
+                     G: np.ndarray | None = None) -> float | None:
+    """Ball radius from the blobs' own edges: from each distance-transform
+    peak, cast rays and take where the non-felt score drops below 0.5."""
+    m = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    dt = cv2.distanceTransform(m, cv2.DIST_L2, 5)
+    rmin, rmax = L_px / 130, L_px / 14
+    pk = (dt >= cv2.dilate(dt, np.ones((5, 5), np.uint8))) & (dt > max(2.0, 0.5 * rmin))
+    ys, xs = np.nonzero(pk)
+    if len(xs) == 0:
+        return None
+    order = np.argsort(-dt[ys, xs])
+    chosen = []
+    for i in order:
+        p = np.array([xs[i], ys[i]], float)
+        if all(np.linalg.norm(p - c) > 0.8 * dt[ys[i], xs[i]] + 2 for c in chosen):
+            chosen.append(p)
+        if len(chosen) >= 40:
+            break
+    src = (S if S is not None else m.astype(np.float32))
+    ang = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+    rs = np.arange(1.0, rmax, 0.5)
+    ests = []
+    for c in chosen:
+        xs_ = c[0] + np.cos(ang)[:, None] * rs[None, :]
+        ys_ = c[1] + np.sin(ang)[:, None] * rs[None, :]
+        if G is not None:
+            # strongest edge on each ray beyond the solid core: shaded ball rims
+            # fade into the cloth colour, but the outline is still the sharpest edge
+            core = dt[int(c[1]), int(c[0])]
+            prof = _bilinear(G, xs_, ys_)
+            lo, hi = np.searchsorted(rs, 0.75 * core), np.searchsorted(rs, min(rmax, 2.2 * core + 2))
+            if hi - lo < 3:
+                continue
+            j = prof[:, lo:hi].argmax(axis=1) + lo
+            peak = prof[np.arange(len(ang)), j]
+            ok = peak > max(10.0, 0.3 * np.median(peak))
+            if ok.mean() < 0.4:
+                continue
+            r = rs[j[ok]]
+        else:
+            prof = _bilinear(src.astype(np.float32), xs_, ys_)
+            below = prof < 0.5
+            first = np.where(below.any(axis=1), below.argmax(axis=1), -1)
+            ok = first > 0
+            if ok.mean() < 0.4:
+                continue
+            r = rs[first[ok]]
+        est = float(np.percentile(r, 35))
+        spread = float(np.percentile(r, 65) - np.percentile(r, 20))
+        if rmin < est < rmax and spread < 0.25 * est + 1.5:
+            ests.append(est + (0.0 if G is not None else 0.25))
+    if not ests:
+        return None
+    return float(np.median(ests))
+
+
+def _hough_radius(roi: np.ndarray, L_px: float) -> float | None:
+    """Coarse ball radius: the most common circle size inside the cushions."""
+    f = min(1.0, 900.0 / L_px)
+    g = cv2.resize(roi, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else roi
+    g = cv2.GaussianBlur(cv2.cvtColor(g, cv2.COLOR_BGR2GRAY), (0, 0), 1.0)
+    Ls = L_px * f
+    c = cv2.HoughCircles(g, cv2.HOUGH_GRADIENT_ALT, dp=1.5, minDist=Ls / 60, param1=60, param2=0.7,
+                         minRadius=int(Ls / 130), maxRadius=int(Ls / 14))
+    if c is None:
+        return None
+    cc = c[0]
+    hh, ww = g.shape[:2]
+    keep = (cc[:, 0] - cc[:, 2] > 2) & (cc[:, 1] - cc[:, 2] > 2) & (cc[:, 0] + cc[:, 2] < ww - 3) & (cc[:, 1] + cc[:, 2] < hh - 3)
+    if not keep.any():
+        return None
+    lr = np.log(cc[keep, 2] / f)
+    counts = [(np.sum(np.abs(lr - x) < 0.08), x) for x in lr]
+    best = max(counts)[1]
+    return float(np.exp(np.median(lr[np.abs(lr - best) < 0.08])))
+
+
+def _refine_center(S: np.ndarray, c: np.ndarray, R: float, nrays: int = 72):
+    ang = np.linspace(0, 2 * np.pi, nrays, endpoint=False)
+    rs = np.arange(0.45 * R, 1.7 * R, 0.25)
+    dx, dy = np.cos(ang)[:, None], np.sin(ang)[:, None]
+    xs = c[0] + dx * rs[None, :]
+    ys = c[1] + dy * rs[None, :]
+    prof = _bilinear(S, xs, ys)
+    above = prof >= 0.5
+    pts = []
+    for k in range(nrays):
+        a = above[k]
+        if not a[0]:
+            continue
+        idx = np.nonzero(~a)[0]
+        if len(idx) == 0:
+            continue
+        j = idx[0]
+        p0, p1 = prof[k, j - 1], prof[k, j]
+        t = (p0 - 0.5) / max(p0 - p1, 1e-6)
+        r = rs[j - 1] + t * (rs[j] - rs[j - 1])
+        if 0.7 * R < r < 1.35 * R:
+            pts.append((xs[k, 0] + (r - rs[0]) * dx[k, 0], ys[k, 0] + (r - rs[0]) * dy[k, 0]))
+    if len(pts) < 12:
+        return c, R, len(pts), 99.0
+    P = np.array(pts)
+    keep = np.ones(len(P), bool)
+    for _ in range(3):
+        Q = P[keep]
+        A = np.c_[Q, np.ones(len(Q))]
+        bvec = -(Q ** 2).sum(axis=1)
+        sol, *_ = np.linalg.lstsq(A, bvec, rcond=None)
+        cx, cy = -sol[0] / 2, -sol[1] / 2
+        rr = np.sqrt(max(cx * cx + cy * cy - sol[2], 1e-6))
+        res = np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - rr)
+        mad = 1.4826 * np.median(res[keep])
+        new = res < max(0.8, 2.5 * mad)
+        if new.sum() < 10 or (new == keep).all():
+            keep = new if new.sum() >= 10 else keep
+            break
+        keep = new
+    Q = P[keep]
+    A = np.c_[Q, np.ones(len(Q))]
+    sol, *_ = np.linalg.lstsq(A, -(Q ** 2).sum(axis=1), rcond=None)
+    cx, cy = -sol[0] / 2, -sol[1] / 2
+    rr = np.sqrt(max(cx * cx + cy * cy - sol[2], 1e-6))
+    rms = float(np.sqrt(np.mean((np.hypot(Q[:, 0] - cx, Q[:, 1] - cy) - rr) ** 2)))
+    if np.hypot(cx - c[0], cy - c[1]) > 0.6 * R or not (0.75 * R < rr < 1.3 * R):
+        return c, R, len(Q), 99.0
+    return np.array([cx, cy]), float(rr), int(keep.sum()), rms
+
+
+def _classify(roi: np.ndarray, c: np.ndarray, r: float):
+    x0, y0 = int(max(0, c[0] - r)), int(max(0, c[1] - r))
+    x1, y1 = int(min(roi.shape[1], c[0] + r + 1)), int(min(roi.shape[0], c[1] + r + 1))
+    patch = roi[y0:y1, x0:x1].astype(np.float32)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    m = (xx - c[0]) ** 2 + (yy - c[1]) ** 2 <= (0.78 * r) ** 2
+    p = patch[m]
+    if len(p) == 0:
+        return 0.0, 0.0, 0.0
+    mx, mn = p.max(axis=1), p.min(axis=1)
+    sat = (mx - mn) / np.maximum(mx, 1)
+    white = float(np.mean((sat < 0.28) & (mx > 140)))
+    dark = float(np.mean(mx < 70))
+    colour = float(np.mean((sat > 0.35) & (mx > 60)))
+    return white, dark, colour
+
+
+def _refine_center_grad(G: np.ndarray, c: np.ndarray, R: float, nrays: int = 72):
+    """Circle fit on gradient-magnitude peaks along rays (colour-blind)."""
+    ang = np.linspace(0, 2 * np.pi, nrays, endpoint=False)
+    rs = np.arange(0.7 * R, 1.3 * R, 0.25)
+    dx, dy = np.cos(ang)[:, None], np.sin(ang)[:, None]
+    xs = c[0] + dx * rs[None, :]
+    ys = c[1] + dy * rs[None, :]
+    prof = _bilinear(G, xs, ys)
+    j = prof.argmax(axis=1)
+    peak = prof[np.arange(nrays), j]
+    good = (peak > max(12.0, 0.35 * np.median(peak))) & (j > 0) & (j < len(rs) - 1)
+    if good.sum() < 0.55 * nrays:
+        return None
+    r = rs[j]
+    P = np.c_[c[0] + np.cos(ang) * r, c[1] + np.sin(ang) * r][good]
+    keep = np.ones(len(P), bool)
+    for _ in range(3):
+        Q = P[keep]
+        A = np.c_[Q, np.ones(len(Q))]
+        sol, *_ = np.linalg.lstsq(A, -(Q ** 2).sum(axis=1), rcond=None)
+        cx, cy = -sol[0] / 2, -sol[1] / 2
+        rr = np.sqrt(max(cx * cx + cy * cy - sol[2], 1e-6))
+        res = np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - rr)
+        new = res < max(0.8, 2.5 * 1.4826 * np.median(res[keep]))
+        if new.sum() < 0.45 * nrays:
+            return None
+        if (new == keep).all():
+            break
+        keep = new
+    rms = float(np.sqrt(np.mean(res[keep] ** 2)))
+    if np.hypot(cx - c[0], cy - c[1]) > 0.5 * R or not (0.85 * R < rr < 1.15 * R) or rms > max(1.0, 0.07 * R):
+        return None
+    return np.array([cx, cy]), float(rr), int(keep.sum()), rms
+
+
+def _hough_extra(roi: np.ndarray, play: np.ndarray, R: float, have: list):
+    """Circles the colour map missed (balls close to the cloth colour)."""
+    if R < 4:
+        return []
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    f = float(np.clip(12.0 / R, 0.25, 1.0))
+    g = cv2.resize(gray, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else gray
+    g = cv2.GaussianBlur(g, (0, 0), 1.0)
+    Rs = R * f
+    circles = cv2.HoughCircles(g, cv2.HOUGH_GRADIENT_ALT, dp=1.5, minDist=1.6 * Rs, param1=60, param2=0.6,
+                               minRadius=int(max(2, 0.8 * Rs)), maxRadius=int(np.ceil(1.25 * Rs)))
+    if circles is None:
+        return []
+    out = []
+    for x, y, r in circles[0]:
+        c = (np.array([x, y]) + 0.5) / f - 0.5
+        xi, yi = int(round(c[0])), int(round(c[1]))
+        if not (0 <= yi < play.shape[0] and 0 <= xi < play.shape[1]) or not play[yi, xi]:
+            continue
+        if any(np.linalg.norm(c - h) < 1.3 * R for h in have):
+            continue
+        out.append(c)
+    return out
+
+
+def detect_balls(img: np.ndarray, fix: TableFix, R_hint: float | None = None, pockets=None):
+    """Coarse detection at reduced scale, then a full-resolution circle fit
+    per ball. Returns (balls, cue_index, R_px)."""
+    table, felt = fix.table, fix.felt
+    q = table.corners_px
+    h, w = img.shape[:2]
+    x0, y0 = np.floor(q.min(axis=0)).astype(int) - 2
+    x1, y1 = np.ceil(q.max(axis=0)).astype(int) + 3
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    roi = img[y0:y1, x0:x1]
+    rh, rw = roi.shape[:2]
+    L_px = table.L * table.px_per_unit((table.L / 2, table.W / 2))
+    if not R_hint:
+        # first look at this table: size the balls once at full resolution
+        lb_full = _local_brightness(roi, felt, 3 * L_px / 45)
+        play_full = np.zeros(roi.shape[:2], np.uint8)
+        cv2.fillConvexPoly(play_full, (q - (x0, y0)).round().astype(np.int32), 1)
+        play_full = cv2.erode(play_full, np.ones((5, 5), np.uint8))
+        S_full = nonfelt_map(roi, felt, lb_full)
+        m_full = ((S_full > 0.5) & (play_full > 0)).astype(np.uint8)
+        R_s = _estimate_radius(m_full, L_px, S_full)
+        R_h = _hough_radius(roi, L_px)
+        cands = [r for r in (R_s, R_h) if r]
+        if len(cands) == 2 and abs(R_s / R_h - 1) < 0.12:
+            cands = [R_s]
+        if not cands:
+            cands = [L_px / 45]
+        if len(cands) == 1:
+            R_hint = cands[0]
+        else:
+            # the two estimates disagree: keep the size that more balls actually fit
+            best = None
+            for rc in cands:
+                res = detect_balls(img, fix, rc, pockets)
+                good = sum(1 for b in res[0] if b.fit_rms < 0.06 * rc + 0.5)
+                if best is None or good > best[0]:
+                    best = (good, res)
+            return best[1]
+    f = float(np.clip(8.0 / R_hint, 0.2, 1.0))
+    small = cv2.resize(roi, (max(1, round(rw * f)), max(1, round(rh * f))), interpolation=cv2.INTER_AREA) if f < 1 else roi
+    fx, fy = small.shape[1] / rw, small.shape[0] / rh
+    R0s = (R_hint or L_px / 45) * fx
+    lb = _local_brightness(small, felt, 3 * R0s)
+    S = nonfelt_map(small, felt, lb)
+    play = np.zeros(small.shape[:2], np.uint8)
+    qs = (q - (x0, y0)) * (fx, fy)
+    cv2.fillConvexPoly(play, qs.round().astype(np.int32), 1)
+    play = cv2.erode(play, np.ones((3, 3), np.uint8))
+    mask = ((S > 0.5) & (play > 0)).astype(np.uint8)
+    Rs = R_hint * fx if R_hint else (_estimate_radius(mask, L_px * fx) or R0s)
+    k = max(3, int(round(1.2 * Rs)) | 1)
+    opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    dt = cv2.distanceTransform(opened, cv2.DIST_L2, 5)
+    peaks = (dt >= cv2.dilate(dt, np.ones((3, 3), np.uint8))) & (dt > 0.6 * Rs)
+    ys, xs = np.nonzero(peaks)
+    order = np.argsort(-dt[ys, xs])
+    centers = []
+    for i in order:
+        p = np.array([xs[i], ys[i]], float)
+        if all(np.linalg.norm(p - c) > 1.45 * Rs for c in centers):
+            centers.append(p)
+    R = Rs / fx
+    balls = []
+    pad = int(np.ceil(1.9 * R)) + 2
+    for c in centers:
+        cf = (c + 0.5) / (fx, fy) - 0.5  # small px centre -> roi px
+        lbv = float(lb[int(c[1]), int(c[0])])
+        px0, py0 = int(max(0, cf[0] - pad)), int(max(0, cf[1] - pad))
+        px1, py1 = int(min(rw, cf[0] + pad + 1)), int(min(rh, cf[1] + pad + 1))
+        patch = roi[py0:py1, px0:px1]
+        Sp = cv2.GaussianBlur(nonfelt_map(patch, felt, np.float32(lbv)), (0, 0), 0.7)
+        cc, rr, nr, rms = _refine_center(Sp, cf - (px0, py0), R)
+        if rms > max(1.2, 0.08 * R):
+            continue  # no clean circular edge: text, lines, UI marks
+        ok = True
+        cc = cc + (px0, py0)
+        white, dark, colour = _classify(roi, cc, rr if ok else R)
+        balls.append(Ball(cc + (x0, y0), rr if ok else R, "ball", white, dark, rms, nr))
+    # colour-blind second pass: gradient circles of the expected size
+    play_full = np.zeros(roi.shape[:2], np.uint8)
+    cv2.fillConvexPoly(play_full, (q - (x0, y0)).round().astype(np.int32), 1)
+    play_full = cv2.erode(play_full, np.ones((3, 3), np.uint8))
+    have = [b.center - (x0, y0) for b in balls]
+    extra = _hough_extra(roi, play_full, R, have)
+    pad2 = int(np.ceil(1.5 * R)) + 3
+    for c in extra:
+        px0, py0 = int(max(0, c[0] - pad2)), int(max(0, c[1] - pad2))
+        px1, py1 = int(min(rw, c[0] + pad2 + 1)), int(min(rh, c[1] + pad2 + 1))
+        lab_p = cv2.cvtColor(roi[py0:py1, px0:px1], cv2.COLOR_BGR2LAB).astype(np.float32)
+        G = np.zeros(lab_p.shape[:2], np.float32)
+        for ch in range(3):
+            G += cv2.magnitude(cv2.Sobel(lab_p[..., ch], cv2.CV_32F, 1, 0, ksize=3),
+                               cv2.Sobel(lab_p[..., ch], cv2.CV_32F, 0, 1, ksize=3))
+        G /= 8.0
+        fit = _refine_center_grad(G, c - (px0, py0), R)
+        if fit is None:
+            continue
+        cc, rr, nr, rms = fit
+        cc = cc + (px0, py0)
+        white, dark, colour = _classify(roi, cc, rr)
+        balls.append(Ball(cc + (x0, y0), rr, "ball", white, dark, rms, nr))
+    # a resting ball lies wholly inside the cushion noses (pocket holes do not)
+    px_u = table.px_per_unit((table.L / 2, table.W / 2))
+    inside = []
+    for b in balls:
+        tp = table.to_table(b.center)
+        m = 0.7 * b.radius / px_u
+        if m <= tp[0] <= table.L - m and m <= tp[1] <= table.W - m:
+            inside.append(b)
+    balls = inside
+    uniq = []
+    for b in sorted(balls, key=lambda b: b.fit_rms):
+        if all(np.linalg.norm(b.center - u.center) > 1.2 * R for u in uniq):
+            uniq.append(b)
+    balls = uniq
+    if pockets is not None:
+        # nothing rests inside a pocket hole; dark holes otherwise read as balls
+        keep = []
+        for b in balls:
+            t = table.to_table(b.center)
+            if all(np.linalg.norm(t - pk.center) > pk.radius for pk in pockets if pk.detected):
+                keep.append(b)
+        balls = keep
+    radii = [b.radius for b in balls if b.fit_rms < 1.5]
+    R_fit = float(np.median(radii)) if radii else R
+    cue = None
+    if balls:
+        j = int(np.argmax([b.white for b in balls]))
+        if balls[j].white > 0.55:
+            cue = j
+    for i, b in enumerate(balls):
+        if i == cue:
+            b.kind = "cue"
+        elif b.dark > 0.45:
+            b.kind = "eight"
+        elif 0.2 < b.white < 0.8:
+            b.kind = "stripe"
+        else:
+            b.kind = "solid"
+    return balls, cue, R_fit
+
+
+# ----------------------------------------------------------------- aiming
+
+_LSD = None
+
+
+def _lsd():
+    global _LSD
+    if _LSD is None:
+        _LSD = cv2.createLineSegmentDetector()
+    return _LSD
+
+
+def _axis_profiles(gray: np.ndarray, c: np.ndarray, dirv: np.ndarray, off: float, t0: float, t1: float, R: float):
+    """Cross-sections of a line-like structure along dirv (pointing away from
+    the cue ball). Returns (axis points, widths, contrast) per station."""
+    nv = np.array([-dirv[1], dirv[0]])
+    ts = np.linspace(t0, t1, 9)
+    ss = np.arange(-1.6 * R, 1.6 * R + 0.01, 0.5)
+    P = c + ts[:, None, None] * dirv + (off + ss)[None, :, None] * nv
+    prof = _bilinear(gray, P[..., 0], P[..., 1])
+    axis, widths, contrast = [], [], []
+    mid = int(np.argmin(np.abs(ss)))
+    for k in range(len(ts)):
+        pr = prof[k]
+        ref = np.median(np.r_[pr[:6], pr[-6:]])
+        dv = np.abs(pr - ref)
+        peak = dv[max(0, mid - int(0.6 * R / 0.5)):mid + int(0.6 * R / 0.5) + 1].max()
+        if peak < 18:
+            continue
+        thr = max(12.0, 0.45 * peak)
+        on = dv > thr
+        j = mid
+        if not on[j]:
+            near = np.nonzero(on)[0]
+            if len(near) == 0:
+                continue
+            j = near[np.argmin(np.abs(near - mid))]
+            if abs(j - mid) * 0.5 > 0.6 * R:
+                continue
+        a = j
+        while a > 0 and on[a - 1]:
+            a -= 1
+        b = j
+        while b < len(pr) - 1 and on[b + 1]:
+            b += 1
+        if a == 0 or b == len(pr) - 1:
+            continue  # runs off the profile: not a line
+        # sub-sample edges
+        def edge(i_in, i_out):
+            v0, v1 = dv[i_in] - thr, dv[i_out] - thr
+            return ss[i_in] + (ss[i_out] - ss[i_in]) * v0 / max(v0 - v1, 1e-6)
+        lo, hi = edge(a, a - 1), edge(b, b + 1)
+        widths.append(hi - lo)
+        axis.append(c + ts[k] * dirv + (off + (lo + hi) / 2) * nv)
+        contrast.append(float(np.median(pr[a:b + 1]) - ref))
+    return np.array(axis), np.array(widths), np.array(contrast)
+
+
+def _refine_stick_axis(gray: np.ndarray, c: np.ndarray, adir: np.ndarray, off: float, hw: float, t0: float,
+                       R: float, max_t: float):
+    """Second pass along the whole visible stick (felt, rails, frame): the two
+    strongest edges near the predicted half-width at each station give an
+    axis point; a robust line through them gives the angle."""
+    h, w = gray.shape
+    nv = np.array([-adir[1], adir[0]])
+    step = max(2.0, 0.6 * R)
+    ts = np.arange(t0, max_t, step)
+    base = c[None, :] + ts[:, None] * adir + off * nv
+    inside = (base[:, 0] > 2) & (base[:, 0] < w - 3) & (base[:, 1] > 2) & (base[:, 1] < h - 3)
+    if inside.sum() < 6:
+        return None
+    ts, base = ts[inside], base[inside]
+    stop = np.nonzero(~inside)[0]
+    win = max(2.0, 0.35 * hw + 1.0)
+    ss = np.arange(-hw - win - 1.0, hw + win + 1.0 + 1e-6, 0.25)
+    P = base[:, None, :] + ss[None, :, None] * nv
+    prof = _bilinear(gray, P[..., 0], P[..., 1])
+    prof = cv2.GaussianBlur(prof, (0, 0), sigmaX=2.4, sigmaY=0.01)  # 0.6 px along the profile
+    g = np.abs(np.gradient(prof, axis=1))
+    pts, tt = [], []
+    for k in range(len(ts)):
+        def edge(lo, hi):
+            m = (ss >= lo) & (ss <= hi)
+            idx = np.nonzero(m)[0]
+            j = idx[np.argmax(g[k, idx])]
+            if g[k, j] < 4.0 or j == 0 or j == len(ss) - 1:
+                return None
+            y0, y1, y2 = g[k, j - 1], g[k, j], g[k, j + 1]
+            den = y0 - 2 * y1 + y2
+            frac = 0.5 * (y0 - y2) / den if abs(den) > 1e-9 else 0.0
+            return ss[j] + float(np.clip(frac, -0.5, 0.5)) * 0.25
+        a = edge(-hw - win, -hw + win)
+        b = edge(hw - win, hw + win)
+        if a is None or b is None or not (0.5 * hw < (b - a) / 2 < 1.6 * hw):
+            continue
+        pts.append(base[k] + nv * (a + b) / 2)
+        tt.append(ts[k])
+    if len(pts) < 6:
+        return None
+    P = np.array(pts)
+    keep = np.ones(len(P), bool)
+    for _ in range(4):
+        mu = P[keep].mean(axis=0)
+        _, _, vt = np.linalg.svd(P[keep] - mu)
+        d = vt[0] if vt[0] @ adir > 0 else -vt[0]
+        res = np.abs((P - mu) @ np.array([-d[1], d[0]]))
+        new = res < max(0.6, 2.5 * 1.4826 * np.median(res[keep]))
+        if new.sum() < 6 or (new == keep).all():
+            break
+        keep = new
+    return d, int(keep.sum()), float(np.ptp(np.array(tt)[keep]))
+
+
+def detect_aim(img: np.ndarray, cue: Ball, R: float, table: Table | None = None) -> Aim | None:
+    """Read the aim from the cue stick (behind the ball) and/or a guide line
+    (in front of it). Line segments find candidates; cross-section profiles
+    give each structure's width and a sub-pixel axis."""
+    h, w = img.shape[:2]
+    half = int(16 * R)
+    c = cue.center
+    x0, y0 = int(max(0, c[0] - half)), int(max(0, c[1] - half))
+    x1, y1 = int(min(w, c[0] + half)), int(min(h, c[1] + half))
+    gray = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    f = float(np.clip(10.0 / R, 0.25, 1.0))
+    gs = cv2.resize(gray, (max(8, round(gray.shape[1] * f)), max(8, round(gray.shape[0] * f))),
+                    interpolation=cv2.INTER_AREA) if f < 1 else gray
+    segs = _lsd().detect(gs)[0]
+    if segs is None:
+        return None
+    sx, sy = gray.shape[1] / gs.shape[1], gray.shape[0] / gs.shape[0]
+    segs = segs.reshape(-1, 4).astype(float)
+    segs = (segs + 0.5) * (sx, sy, sx, sy) - 0.5
+    cl = c - (x0, y0)  # cue centre in roi coords
+    p, q = segs[:, :2], segs[:, 2:]
+    d = q - p
+    ln = np.linalg.norm(d, axis=1)
+    ok = ln > 1.6 * R
+    p, q, d, ln = p[ok], q[ok], d[ok], ln[ok]
+    if len(ln) == 0:
+        return None
+    u = d / ln[:, None]
+    nrm = np.c_[-u[:, 1], u[:, 0]]
+    perp = np.abs(((cl - p) * nrm).sum(axis=1))
+    side = (p + q) / 2 - cl
+    keep = (perp < 1.1 * R) & (np.linalg.norm(side, axis=1) > 1.2 * R)
+    if not keep.any():
+        return None
+    p, q, u, ln, side = p[keep], q[keep], u[keep], ln[keep], side[keep]
+    flip = (u * side).sum(axis=1) < 0
+    u[flip] = -u[flip]
+    theta = np.arctan2(u[:, 1], u[:, 0])
+    groups = []
+    for i in np.argsort(-ln):
+        for g in groups:
+            if abs(np.angle(np.exp(1j * (theta[i] - g["theta"])))) < np.radians(3):
+                g["idx"].append(i)
+                break
+        else:
+            groups.append({"theta": theta[i], "idx": [i]})
+    grayf = gray.astype(np.float32)
+    gray_full = None
+    found = []
+    for g in groups:
+        idx = np.array(g["idx"])
+        if ln[idx].sum() < 2.5 * R:
+            continue
+        ang = float(np.angle((ln[idx] ** 2 * np.exp(1j * theta[idx])).sum()))
+        dirv = np.array([np.cos(ang), np.sin(ang)])
+        nv = np.array([-dirv[1], dirv[0]])
+        ends = np.r_[p[idx] - cl, q[idx] - cl]
+        start = float((ends @ dirv).min())
+        reach = float((ends @ dirv).max())
+        off = float(np.average(((p[idx] + q[idx]) / 2 - cl) @ nv, weights=ln[idx]))
+        t0 = max(start + 0.3 * R, 1.15 * R)
+        t1 = min(reach - 0.3 * R, t0 + 12 * R)
+        if t1 - t0 < 1.5 * R:
+            continue
+        axis, widths, contrast = _axis_profiles(grayf, cl, dirv, off, t0, t1, R)
+        if len(axis) < 4:
+            continue
+        mu = axis.mean(axis=0)
+        _, sv, vt = np.linalg.svd(axis - mu)
+        adir = vt[0] if vt[0] @ dirv > 0 else -vt[0]
+        resid = np.abs((axis - mu) @ np.array([-adir[1], adir[0]]))
+        if np.median(resid) > max(1.0, 0.1 * R):
+            continue
+        width = float(np.median(widths))
+        off_fit = float((mu - cl) @ np.array([-adir[1], adir[0]]))
+        if gray_full is None:
+            gray_full = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if width > 3.0 and width < 2.2 * R:
+            ref = _refine_stick_axis(gray_full, c, adir, off_fit, width / 2, t0, R, 60 * R)
+            if ref is not None and ref[1] >= len(axis) and abs(np.angle(np.exp(1j * (np.arctan2(ref[0][1], ref[0][0]) - np.arctan2(adir[1], adir[0]))))) < np.radians(1.5):
+                adir = ref[0]
+        # features that tell a guide line from a cue
+        ts_ax = (axis - cl) @ adir
+        taper = float(np.polyfit(ts_ax, widths, 1)[0]) if len(widths) >= 4 else 0.0
+        pts_img = axis + (x0, y0)
+        cols = np.array([img[int(round(y)), int(round(x))] for x, y in pts_img
+                         if 0 <= int(round(y)) < h and 0 <= int(round(x)) < w], float)
+        mx, mn = cols.max(axis=1), cols.min(axis=1)
+        white = bool(np.median(mn) > 160 and np.median(mx - mn) < 60)
+        nv2 = np.array([-adir[1], adir[0]])
+        end_t = reach
+        misses = 0
+        t_ = reach
+        off_img = c + off_fit * nv2
+        while t_ < 90 * R:
+            pa = off_img + adir * t_
+            if not (1 <= pa[0] < w - 2 and 1 <= pa[1] < h - 2):
+                end_t = None  # runs out of the window
+                break
+            sd = (width / 2 + 0.6 * R) * nv2
+            v = _bilinear(gray_full, np.array([[pa[0], pa[0] + sd[0], pa[0] - sd[0]]]),
+                          np.array([[pa[1], pa[1] + sd[1], pa[1] - sd[1]]]))[0]
+            if abs(v[0] - 0.5 * (v[1] + v[2])) > 18:
+                end_t, misses = t_, 0
+            else:
+                misses += 1
+                if misses >= 3:
+                    break
+            t_ += 0.5 * R
+        end_in = None
+        if table is not None and end_t is not None:
+            e = table.to_table(off_img + adir * end_t)
+            end_in = bool(-0.2 * table.R < e[0] < table.L + 0.2 * table.R and -0.2 * table.R < e[1] < table.W + 0.2 * table.R)
+        elif end_t is None:
+            end_in = False
+        guideness = (2.0 * white + (width <= 0.3 * R) + (abs(taper) < 0.01) + (start < 1.7 * R)
+                     + (1.5 if end_in else (-1.5 if end_in is False else 0.0)))
+        found.append(dict(angle=float(np.arctan2(adir[1], adir[0])), width=width, start=start, reach=reach,
+                          contrast=float(np.median(contrast)), n=len(axis), off=off_fit,
+                          span=float(np.ptp((axis - mu) @ adir)), white=white, taper=taper, end_in=end_in,
+                          g=float(guideness)))
+    if not found:
+        return None
+    # a cue on one side and a guide line on the other: the more guide-like is the guide
+    for f in found:
+        f["guide"] = f["g"] >= 3.5 and f["start"] < 2.2 * R and abs(f["off"]) < 0.35 * R
+    found.sort(key=lambda f: -f["span"] * f["n"])
+    for i, f1 in enumerate(found):
+        for f2 in found[i + 1:]:
+            if abs(np.angle(np.exp(1j * (f1["angle"] - f2["angle"] - np.pi)))) < np.radians(4):
+                gi, si = (f1, f2) if f1["g"] >= f2["g"] else (f2, f1)
+                gi["guide"], si["guide"] = True, False
+    guides = [f for f in found if f["guide"]]
+    # a cue points at the ball (small axis offset), starts outside it, and has body
+    sticks = [f for f in found if not f["guide"] and max(3.0, 0.18 * R) < f["width"] < 2.2 * R
+              and 0.8 * R < f["start"] < 6 * R and abs(f["off"]) < 0.6 * R]
+    stick = max(sticks, key=lambda f: f["span"] * f["n"], default=None)
+    guide = max(guides, key=lambda f: f["span"] * f["n"], default=None)
+    if stick is not None:
+        ang = float(np.angle(np.exp(1j * (stick["angle"] + np.pi))))  # the ball leaves away from the stick
+        conf = float(min(1.0, stick["span"] / (6 * R)))
+        src = "stick"
+        if guide is not None and abs(np.angle(np.exp(1j * (guide["angle"] - ang)))) < np.radians(3):
+            ang, src, conf = guide["angle"], "stick+guide", 1.0
+        tip = c - np.array([np.cos(ang), np.sin(ang)]) * stick["start"]
+        return Aim(ang, src, conf, tip, stick["span"])
+    if guide is not None:
+        return Aim(guide["angle"], "guide", float(min(1.0, guide["span"] / (4 * R))), None, guide["span"])
+    return None
+
+
+# ------------------------------------------------------------------ driver
+
+
+class Analyzer:
+    """Stateful analyzer: caches the table, tracks balls, smooths the aim."""
+
+    def __init__(self):
+        self.fix: TableFix | None = None
+        self.R: float | None = None
+        self.frame_shape = None
+        self._check_counter = 0
+        self.balls: list[Ball] = []
+        self.cue: int | None = None
+        self.ball_time = 0.0
+        self.cue_patch = None
+
+    def reset(self):
+        self.fix = None
+        self.R = None
+        self.balls, self.cue = [], None
+
+    def _cue_patch(self, img):
+        b = self.balls[self.cue]
+        r = int(self.R * 0.7)
+        x, y = int(b.center[0]), int(b.center[1])
+        p = img[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1]
+        return cv2.cvtColor(p, cv2.COLOR_BGR2GRAY).astype(np.int16)
+
+    def analyze_live(self, img: np.ndarray, ball_period: float = 0.12) -> Scene:
+        """Per-frame entry point: aim every frame, balls when stale or moved."""
+        import time
+        now = time.perf_counter()
+        stale = self.fix is None or self.frame_shape != img.shape or self.cue is None or not self.balls
+        if not stale and now - self.ball_time > ball_period:
+            stale = True
+        if not stale and self.cue_patch is not None:
+            cur = self._cue_patch(img)
+            if cur.shape != self.cue_patch.shape or np.abs(cur - self.cue_patch).mean() > 12:
+                stale = True
+        if stale:
+            sc = self.analyze(img)
+            if self.cue is not None:
+                self.cue_patch = self._cue_patch(img)
+            return sc
+        t0 = time.perf_counter()
+        aim = detect_aim(img, self.balls[self.cue], self.R, self.fix.table)
+        tm = {"aim": (time.perf_counter() - t0) * 1000}
+        tm["total"] = tm["aim"]
+        return Scene(self.fix.table, self.fix.felt, self.balls, self.cue, aim, tm)
+
+    def _table_still_valid(self, img: np.ndarray) -> bool:
+        fix = self.fix
+        q = fix.table.corners_px
+        c = q.mean(axis=0)
+        pts = c + 0.8 * (q - c)
+        pts = np.r_[pts, [(pts[0] + pts[1]) / 2, (pts[2] + pts[3]) / 2, c]]
+        h, w = img.shape[:2]
+        good = 0
+        for x, y in pts:
+            xi, yi = int(np.clip(x, 0, w - 1)), int(np.clip(y, 0, h - 1))
+            patch = img[max(0, yi - 3):yi + 4, max(0, xi - 3):xi + 4].reshape(-1, 3).astype(np.float32)
+            s = patch.sum(axis=1) + 1
+            ch = np.c_[patch[:, 2] / s, patch[:, 1] / s]
+            dc = np.linalg.norm(ch - fix.felt.chroma, axis=1) / fix.felt.sigma
+            good += np.mean(dc < 4) > 0.5
+        return good >= 4
+
+    def analyze(self, img: np.ndarray, *, want_aim: bool = True) -> Scene:
+        import time
+        t0 = time.perf_counter()
+        tm = {}
+        if self.fix is None or self.frame_shape != img.shape:
+            self.fix = None
+        else:
+            self._check_counter += 1
+            if self._check_counter % 15 == 0 and not self._table_still_valid(img):
+                self.fix = None
+        if self.fix is None:
+            self.fix = detect_table(img)
+            self.frame_shape = img.shape
+            self.R = None
+            tm["table"] = (time.perf_counter() - t0) * 1000
+            if self.fix is None:
+                return Scene(None, timings=tm)
+        fix = self.fix
+        t1 = time.perf_counter()
+        px = fix.table.px_per_unit((fix.table.L / 2, fix.table.W / 2))
+        if self.R is None:
+            _, _, R = detect_balls(img, fix, None)
+            self.R = R
+            fix.table.R = R / px
+            detect_pockets(img, fix.table, fix.felt.brightness)
+        balls, cue, R = detect_balls(img, fix, self.R, fix.table.pockets)
+        if abs(R - self.R) > 0.05 * self.R:
+            self.R = R
+            fix.table.R = R / px
+            detect_pockets(img, fix.table, fix.felt.brightness)
+        tm["balls"] = (time.perf_counter() - t1) * 1000
+        self.balls, self.cue = balls, cue
+        self.ball_time = time.perf_counter()
+        aim = None
+        if want_aim and cue is not None:
+            t2 = time.perf_counter()
+            aim = detect_aim(img, balls[cue], self.R, fix.table)
+            tm["aim"] = (time.perf_counter() - t2) * 1000
+        tm["total"] = (time.perf_counter() - t0) * 1000
+        return Scene(fix.table, fix.felt, balls, cue, aim, tm)
