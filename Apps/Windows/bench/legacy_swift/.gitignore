@@ -1,0 +1,5 @@
+_src/
+.build/
+.swiftpm/
+out/
+Package.resolved
