@@ -23,6 +23,8 @@ Measured on 2026-12-18 on a Windows 11 PC (i9-14900K) with three monitors:
 | --- | --- | --- | --- |
 | Real game | 360 | [Classic Pool Game](https://github.com/henshmi/Classic-Pool-Game) in Chromium, random layouts and aims, 6 window sizes and scales (100–200%) | The game's own ball positions and cue angle; its physics run at 20x its step for the ideal path |
 | Real game, as played | 120 | Same game, the game's real frame step, shot power 10–22, 100% and 125% | What the game actually did with the shot |
+| Phone style | 200 | Simulator matched to public screenshots of the iMessage 8-ball game: portrait table, teal cloth, shadowed cushions, thin cue, the game's white guide; iPhone screens mirrored at 900–2000 px tall, 60% with mirror blur and compression | Exact geometry |
+| Phone screenshot | 1 | A public how-to screenshot of the iMessage 8-ball game, mid-aim | The game's own drawn guide (ghost ring, object-ball line) |
 | Synthetic | 600 | Independent renderer: 7 cloth colours, wood/metal rails, rotated tables, mild perspective, racks, guide lines, balls 5–43 px, JPEG and noise, HUD clutter | Exact geometry |
 | Live | 64 | Real game window + CuePilot overlay on two monitors, read back with desktop duplication | The game's state mapped to the screen |
 
@@ -34,11 +36,11 @@ Measured on 2026-12-18 on a Windows 11 PC (i9-14900K) with three monitors:
 | --- | --- | --- |
 | Table found | 100% | 100% |
 | Cushion line error (median / p95) | 66 / 71 px | 0.55 / 1.0 px |
-| Balls found | 4.2% | 99.9% |
+| Balls found | 4.2% | 99.85% |
 | False balls | 9.1% | 0% |
 | Ball centre error (median / p95) | 13.5 / 21.7 px | 0.21 / 0.74 px |
-| Cue ball found | 0% | 99.7% |
-| Aim found | 0% | 99.2% |
+| Cue ball found | 0% | 99.2% |
+| Aim found | 0% | 98.6% |
 | Aim error (median / p95 / max) | – | 0.03° / 0.11° / 1.8° |
 | First ball hit predicted right | – | 92.4% |
 | Ghost ball error (median) | – | 1.0 px |
@@ -67,18 +69,51 @@ the cue ball "touches" depends on shot power. That's the remaining spread.
 
 | | Old code | New |
 | --- | --- | --- |
-| Table found | 59% (corners 502 px off) | 97.3% |
-| Cushion line error (median / p95) | 502 / 1144 px | 1.1 / 2.9 px |
-| Balls found | 6.2% | 86.1% |
-| False balls | 92% | 3.0% |
+| Table found | 59% (corners 502 px off) | 97.0% |
+| Cushion line error (median / p95) | 502 / 1144 px | 1.8 / 3.5 px |
+| Balls found | 6.2% | 86.5% |
+| False balls | 92% | 1.3% |
 | Ball centre error (median / p95) | 4.0 / 18.7 px | 0.11 / 1.6 px |
 | Cue ball found | 0.5% | 88.5% |
 | Aim found | 0.2% | 89.1% |
-| Aim error (median / p95) | – | 0.045° / 1.3° |
-| Ghost ball error (median) | – | 1.5 px |
+| Aim error (median / p95) | – | 0.048° / 1.5° |
+| Ghost ball error (median) | – | 1.6 px |
 
 The misses are mostly balls the same colour as the cloth sitting in
 clusters, and cues that run along a rail.
+
+### Phone style (200 frames)
+
+| | Old code | New |
+| --- | --- | --- |
+| Table found | 0% | 100% |
+| Cushion line error (median / p95) | – | 0.34 / 13.7 px |
+| Balls found | 0% | 91.3% |
+| False balls | – | 0.4% |
+| Ball centre error (median / p95) | – | 0.17 / 0.84 px |
+| Cue ball found | 0% | 95.0% |
+| Aim found | 0% | 95.9% |
+| Aim error (median / p95) | – | 0.011° / 0.39° |
+| Ghost ball error (median) | – | 1.0 px |
+| Object ball direction (median) | – | 1.1° |
+| First rail bounce (median) | – | 0.32 px |
+
+The old code only accepts green cloth, and this game's cloth is teal. The
+cushion tail comes from small mirror windows (under 500 px wide), where
+the cushion's shadow band and edge blur into one.
+
+### Phone screenshot
+
+On a real screenshot of the iMessage game mid-aim, scored against what the
+game itself drew:
+
+| | Error |
+| --- | --- |
+| Ghost ball vs the game's ghost ring | 0.64 px |
+| Object-ball direction vs the game's line | 0.22° |
+| Aim from the cue alone vs the game's guide | 0.04° |
+
+The last row matters on Hard, where the game hides its guide.
 
 ## Live, on screen
 
@@ -134,8 +169,11 @@ bounds on both monitors.
 - Mouse-follow mode (the overlay tracking the cursor directly) is covered by
   unit tests only. The live tests drive the game with page-level mouse
   events, which don't move the Windows cursor.
-- Only one real game was tested end to end. Commercial games may draw
-  things these sets don't have.
+- Only one real game was tested end to end. The phone game was tested on
+  a simulator and one public screenshot, not live: it needs the phone
+  mirrored to the PC (any AirPlay receiver).
+- Small mirror windows (under 500 px wide) place the cushion line less
+  reliably in the phone style.
 
 ## Reproduce
 
@@ -145,6 +183,7 @@ cd Apps\Windows
 .venv\Scripts\python -m playwright install chromium
 .venv\Scripts\python -m bench.fetch_testbeds
 .venv\Scripts\python -m bench.synth.render --out bench\data\synth_v1 --count 600 --seed 1000
+.venv\Scripts\python -m bench.synth.phone8 --out bench\data\phone8_v1 --count 200 --seed 5000
 .venv\Scripts\python -m bench.make_classic_set --out bench\data\classic_v1 --per-config 60 --seed 2026
 .venv\Scripts\python -m bench.make_classic_set --out bench\data\classic_played --per-config 60 --seed 77 --substeps 1 --power 10,22 --configs 0,3
 .venv\Scripts\python -m bench.evaluate bench\data\classic_v1

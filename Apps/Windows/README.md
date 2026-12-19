@@ -45,6 +45,12 @@ Options for `live`: `--cue-bounces N` and `--object-bounces N` (rail
 bounces drawn), `--thickness`, `--always` (draw even when the game isn't
 in front), `--no-learn`, `--no-cursor`.
 
+## Phone games
+
+For a game on your phone, mirror the phone to the PC (any AirPlay
+receiver), then pick the mirror window. You play on the phone; the lines
+sit on the PC copy of the table.
+
 ## How it works
 
 1. **Capture.** Windows Graphics Capture grabs the game window itself, so

@@ -219,7 +219,9 @@ def find_cushion_lines(img: np.ndarray, rough: np.ndarray, lab_full: np.ndarray,
         ns = len(ts)
         flat = P.reshape(ns * len(strip), len(offs), 2)
         allprof = _bilinear(lab_full, flat[..., 0], flat[..., 1]).reshape(ns, len(strip), len(offs), 3).mean(axis=1)
-        for t, base, prof in zip(ts, bases, allprof):
+        sids = []
+        mags = []
+        for si, (t, base, prof) in enumerate(zip(ts, bases, allprof)):
             k = 3
             cs = np.cumsum(np.r_[np.zeros((1, 3)), prof], axis=0)
             m = len(prof)
@@ -231,73 +233,75 @@ def find_cushion_lines(img: np.ndarray, rough: np.ndarray, lab_full: np.ndarray,
             ref = stepmag[: max(5, len(stepmag) // 3)]
             noise = np.median(ref) + 1.4826 * np.median(np.abs(ref - np.median(ref)))
             thr = max(7.0, 3.5 * noise)
-            # the nose: the first sharp step out of the bed cloth that does not
-            # come back to bed cloth right after it (a cue or a line lying on the
-            # bed has bed on both sides; the cushion/rail does not)
             bed_in = np.linalg.norm((inner - bed_lab) * np.array([0.5, 1, 1]), axis=1) < 22
-            strong = stepmag > thr
-            look = max(6, int(0.15 * short / step))
-            j = None
-            run_start = None
-            for jj in np.nonzero(strong & bed_in)[0]:
-                if run_start is not None and jj == run_start[1] + 1:
-                    run_start = (run_start[0], jj)
-                    continue
-                run_start = (jj, jj)
-                # cloth colour just before this edge, clear of the edge's own blur
-                r1 = max(1, idx[jj] - 2 * k)
+            good = (stepmag > thr) & bed_in
+            look = max(8, int(0.15 * short / step))
+            # every sharp edge with cloth on its inner side is a candidate; a run of
+            # neighbouring samples is one edge
+            jj = np.nonzero(good)[0]
+            if len(jj) == 0:
+                continue
+            runs = np.split(jj, np.nonzero(np.diff(jj) > 1)[0] + 1)
+            for run in runs:
+                j = int(run[np.argmax(stepmag[run])])
+                pj = idx[j]
+                # gradual ramps (cushion shadows, vignettes) are not edges
+                # a thin thing lying on the cloth (guide line, cue) has the same
+                # colour on both sides; the cushion side never comes back to it
+                r1 = max(1, pj - 2 * k)
                 ref_in = np.median(prof[max(0, r1 - 12):r1], axis=0)
-                a0 = idx[jj] + k + 2
-                seg = prof[a0:a0 + look]
-                if len(seg) >= 6:
+                # and right at the edge (a cushion shadow there differs from open cloth)
+                ref_near = prof[max(0, r1 - 3):r1 + 1].mean(axis=0)
+                seg = prof[pj + k + 2:pj + k + 2 + look]
+                if len(seg) >= 8 and np.linalg.norm((ref_near - ref_in) * np.array([0.5, 1, 1])) < 7:
                     cs2 = np.cumsum(np.r_[np.zeros((1, 3)), seg], axis=0)
                     win = (cs2[6:] - cs2[:-6]) / 6
                     back = np.linalg.norm((win - ref_in) * np.array([0.5, 1, 1]), axis=1) < 7
-                    # must stay bed-like for a while: colour blends across an
-                    # edge pass briefly through bed-like values
-                    run = np.convolve(back.astype(int), np.ones(8, int), mode="valid")
-                    if len(run) and run.max() >= 8:
+                    run8 = np.convolve(back.astype(int), np.ones(8, int), mode="valid")
+                    if len(run8) and run8.max() >= 8:
                         continue
-                j = jj
-                break
-            if j is None:
-                continue
-            # peak of this step only (a thin highlight strip can sit right beside it):
-            # climb while rising, at most 2k samples
-            j0 = j
-            while j + 1 < len(stepmag) and j + 1 <= j0 + 2 * k and stepmag[j + 1] >= stepmag[j]:
-                j += 1
-            # sub-sample: parabola on stepmag at a true local maximum only
-            frac = 0.0
-            if 0 < j < len(stepmag) - 1:
-                y0, y1, y2 = stepmag[j - 1], stepmag[j], stepmag[j + 1]
-                den = y0 - 2 * y1 + y2
-                if den < -1e-9:
-                    frac = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))
-            off = offs[idx[j]] + (frac - 0.5) * step  # boundary sits between samples
-            pts.append(base + nrm * off)
+                frac = 0.0
+                if 0 < j < len(stepmag) - 1:
+                    y0, y1, y2 = stepmag[j - 1], stepmag[j], stepmag[j + 1]
+                    den = y0 - 2 * y1 + y2
+                    if den < -1e-9:
+                        frac = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))
+                off = offs[pj] + (frac - 0.5) * step  # boundary sits between samples
+                pts.append(base + nrm * off)
+                sids.append(si)
+                mags.append(float(stepmag[j]))
         if len(pts) < 6:
             return None
         P = np.array(pts)
-        # candidate lines: up to three RANSAC lines, each with real support
-        cands = []
-        rest = P
-        for _ in range(3):
-            if len(rest) < max(4, 0.2 * len(P)):
-                break
-            f_ = _fit_line_ransac(rest, tol=1.5, min_frac=max(0.2 * len(P) / len(rest), 0.2))
-            if f_ is None:
-                break
-            nrm_f = np.array([-f_[1][1], f_[1][0]])
-            inl = np.abs((rest - f_[0]) @ nrm_f) <= 1.5
-            cands.append((f_[0], f_[1], inl.sum() / len(P)))
-            rest = rest[~inl]
-        # the nose runs along the rough side; anything straight on the cloth along
-        # the rail (a cue) is further in: take the outermost well-supported line
-        cands = [cd for cd in cands if abs(cd[1] @ u) > np.cos(np.radians(4))]
+        S = np.array(sids)
+        M = np.array(mags)
+        # candidate lines along the side, each with its share of profiles that see it
+        def find_lines(tol):
+            out = []
+            keep = np.ones(len(P), bool)
+            for _ in range(5):
+                if keep.sum() < 4:
+                    break
+                f_ = _fit_line_ransac(P[keep], tol=tol, min_frac=min(1.0, 0.25 * ns / keep.sum()))
+                if f_ is None:
+                    break
+                nrm_f = np.array([-f_[1][1], f_[1][0]])
+                inl = keep & (np.abs((P - f_[0]) @ nrm_f) <= tol)
+                support = len(set(S[inl].tolist())) / ns
+                out.append((f_[0], f_[1], support, float(np.median(M[inl]))))
+                keep &= ~inl
+            return [cd for cd in out if abs(cd[1] @ u) > np.cos(np.radians(4)) and cd[2] >= 0.35]
+
+        cands = find_lines(0.9) or find_lines(1.6)
         if not cands:
             return None
-        fit = max(cands, key=lambda cd: (cd[0] - a) @ nrm if cd[2] >= 0.2 else -1e9)
+        # the nose runs along the whole rail: among lines most profiles see, with
+        # real contrast (not the start of a soft shadow), take the innermost. A
+        # cushion top or rail edge further out is just as continuous.
+        best = max(cd[2] for cd in cands)
+        cmax = max(cd[3] for cd in cands)
+        elig = [cd for cd in cands if cd[2] >= min(0.5, best - 0.15) and cd[3] >= 0.4 * cmax]
+        fit = min(elig or cands, key=lambda cd: (cd[0] - a) @ nrm)
         lines.append((fit[0], fit[1], fit[2]))
     quad = []
     for i in range(4):
@@ -486,7 +490,9 @@ def _estimate_radius(mask: np.ndarray, L_px: float, S: np.ndarray | None = None,
             r = rs[first[ok]]
         est = float(np.percentile(r, 35))
         spread = float(np.percentile(r, 65) - np.percentile(r, 20))
-        if rmin < est < rmax and spread < 0.25 * est + 1.5:
+        # a ball measures the same in every direction; a cue's width doesn't
+        iso = float(np.percentile(r, 85) - np.percentile(r, 10))
+        if rmin < est < rmax and spread < 0.25 * est + 1.5 and iso < 0.45 * est + 1.5:
             ests.append(est + (0.0 if G is not None else 0.25))
     if not ests:
         return None
