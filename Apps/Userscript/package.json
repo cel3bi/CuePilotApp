@@ -1,0 +1,7 @@
+{
+  "name": "cuepilot-userscript",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "build": "node build.mjs", "test": "node test/shots.mjs" }
+}

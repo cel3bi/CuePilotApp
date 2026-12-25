@@ -17,6 +17,8 @@ AIM = (255, 255, 255)
 OBJECT = (40, 220, 255)
 CUE_AFTER = (255, 200, 80)
 POT = (90, 255, 90)
+GOOD = (122, 224, 53)
+BAD = (77, 77, 255)
 EDGE = (0, 0, 0)
 
 
@@ -65,20 +67,58 @@ def _circle(img, c, r, color, thick, edge=True):
     cv2.circle(img, ci, ri, tuple(color) + a, thick, cv2.LINE_AA, SHIFT)
 
 
+def _dashed(img, pts, color, thick, dash=9.0, gap=7.0):
+    """Dashed polyline; pts in sub-pixel ints from _pts."""
+    p = np.asarray(pts, float).reshape(-1, 2) / SCALE
+    pos = 0.0
+    for a, b in zip(p[:-1], p[1:]):
+        n = float(np.hypot(*(b - a)))
+        if n < 1e-6:
+            continue
+        t = -pos
+        while t < n:
+            u, v = max(t, 0.0), min(t + dash, n)
+            if v > u:
+                _poly(img, np.round(np.array([a + (b - a) * u / n, a + (b - a) * v / n]) * SCALE).astype(np.int32), color, thick)
+            t += dash + gap
+        pos = (pos + n) % (dash + gap)
+
+
+def draw_advice(img, table: Table, scene, legal, shot, path, R_px: float, offset=(0, 0), thickness: int = 2) -> None:
+    """Rings on the balls you may hit, and the suggested shot in dashed green."""
+    off = np.asarray(offset, float)
+    thin = max(1, thickness - 1)
+    for i in legal:
+        _circle(img, np.round((scene.balls[i].center - off) * SCALE), R_px * 1.3, GOOD, 1)
+    if shot is None:
+        return
+    cue = np.round((scene.cue_ball.center - off) * SCALE).astype(np.int32)
+    ghost = _pts(table, [shot.ghost], off)[0]
+    _dashed(img, [cue, ghost], GOOD, thin)
+    _circle(img, ghost, R_px, GOOD, thin)
+    if path is not None and len(path) > 1:
+        _dashed(img, _pts(table, path, off), GOOD, thin)
+    pk = next(p for p in table.pockets if p.id == shot.pocket)
+    _circle(img, _pts(table, [pk.center], off)[0], R_px * 1.5, GOOD, thickness)
+
+
 def draw_guidance(img: np.ndarray, g: Guidance, offset=(0, 0), thickness: int = 2,
-                  show_pockets: bool = False) -> None:
+                  show_pockets: bool = False, verdict: str | None = None) -> None:
     """Draw onto img (BGR or BGRA-premultiplied, transparent black for overlay).
     offset: image px of img's top-left corner in captured-frame coordinates."""
     t = g.table
     off = np.asarray(offset, float)
     pr = g.prediction
     R_img = g.R_px
-    _poly(img, _pts(t, pr.cue.points, off), AIM, thickness)
+    foul = verdict in ("scratch", "wrong ball")
+    aim_c = BAD if foul else AIM
+    obj_c = BAD if foul else GOOD if verdict == "pot" else OBJECT
+    _poly(img, _pts(t, pr.cue.points, off), aim_c, thickness)
     if pr.ghost is not None:
         gc = _pts(t, [pr.ghost], off)[0]
-        _circle(img, gc, R_img, AIM, thickness)
+        _circle(img, gc, R_img, aim_c, thickness)
         if pr.object_path is not None:
-            _poly(img, _pts(t, pr.object_path.points, off), OBJECT, thickness + 1)
+            _poly(img, _pts(t, pr.object_path.points, off), obj_c, thickness + 1)
             if pr.object_path.pocket:
                 pk = next(p for p in t.pockets if p.id == pr.object_path.pocket)
                 _circle(img, _pts(t, [pk.center], off)[0], R_img * 1.25, POT, thickness + 1)
@@ -90,7 +130,7 @@ def draw_guidance(img: np.ndarray, g: Guidance, offset=(0, 0), thickness: int = 
     if show_pockets:
         for pk in t.pockets:
             c = _pts(t, [pk.center], off)[0]
-            r = pk.radius * t.px_per_unit(pk.center)
+            r = (pk.hole or pk.radius) * t.px_per_unit(pk.center)
             _circle(img, c, r, (255, 0, 255) if pk.detected else (128, 0, 128), 1, edge=False)
 
 

@@ -178,3 +178,54 @@ def qpc_100ns() -> int:
     kernel32.QueryPerformanceCounter(ctypes.byref(c))
     kernel32.QueryPerformanceFrequency(ctypes.byref(f))
     return c.value * 10_000_000 // f.value
+
+
+def grab_screen(rect) -> "object":
+    """One BGR picture of a desktop rectangle (physical px), as shown right now."""
+    import numpy as np
+    x, y, w, h = rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]
+
+    class BMI(ctypes.Structure):
+        _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long), ("biPlanes", wt.WORD),
+                    ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("rest", wt.DWORD * 5)]
+    g, u = ctypes.WinDLL("gdi32"), ctypes.WinDLL("user32")
+    for f in (u.GetDC, g.CreateCompatibleDC, g.CreateCompatibleBitmap, g.SelectObject):
+        f.restype = ctypes.c_void_p
+    P = ctypes.c_void_p
+    u.GetDC.argtypes, u.ReleaseDC.argtypes = [P], [P, P]
+    g.CreateCompatibleDC.argtypes, g.CreateCompatibleBitmap.argtypes = [P], [P, ctypes.c_int, ctypes.c_int]
+    g.SelectObject.argtypes, g.DeleteObject.argtypes, g.DeleteDC.argtypes = [P, P], [P], [P]
+    g.BitBlt.argtypes = [P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, P, ctypes.c_int, ctypes.c_int, wt.DWORD]
+    g.GetDIBits.argtypes = [P, P, wt.UINT, wt.UINT, P, P, wt.UINT]
+    dc = u.GetDC(None)
+    mem = g.CreateCompatibleDC(dc)
+    bmp = g.CreateCompatibleBitmap(dc, w, h)
+    old = g.SelectObject(mem, bmp)
+    try:
+        g.BitBlt(mem, 0, 0, w, h, dc, x, y, 0x00CC0020)
+        bi = BMI(ctypes.sizeof(BMI), w, -h, 1, 32, 0)
+        out = np.empty((h, w, 4), np.uint8)
+        g.SelectObject(mem, old)
+        g.GetDIBits(dc, bmp, 0, h, out.ctypes.data_as(P), ctypes.byref(bi), 0)
+    finally:
+        g.DeleteObject(bmp)
+        g.DeleteDC(mem)
+        u.ReleaseDC(None, dc)
+    return out[:, :, :3].copy()
+
+
+def window_pid(hwnd: int) -> int:
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+    return pid.value
+
+
+def window_at(x: int, y: int) -> int:
+    h = user32.WindowFromPoint(wt.POINT(int(x), int(y)))
+    return int(user32.GetAncestor(h, GA_ROOT) or 0) if h else 0
+
+
+def exclude_from_capture(hwnd: int) -> bool:
+    """Hide a window from screen capture (it still shows on the monitor)."""
+    user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+    return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))

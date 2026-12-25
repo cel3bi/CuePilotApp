@@ -61,7 +61,8 @@ def _match(pred: np.ndarray, truth: np.ndarray, tol: float):
 class Pred:
     """Normalised detector output."""
 
-    def __init__(self, quad=None, balls=(), cue=None, aim=None, R=None, ms=0.0, table=None):
+    def __init__(self, quad=None, balls=(), cue=None, aim=None, R=None, ms=0.0, table=None, kinds=None):
+        self.kinds = kinds
         self.quad = quad
         self.balls = np.array(balls, float).reshape(-1, 2)
         self.cue = cue          # index into balls
@@ -71,15 +72,45 @@ class Pred:
         self.table = table
 
 
+MODEL = "auto"
+
+
+_an = None
+
+
 def run_cuepilot(img) -> Pred:
-    a = Analyzer()
+    global _an
+    _an = _an or Analyzer(MODEL)
+    _an.reset()                     # every frame is judged on its own
+    if not os.environ.get("CUEPILOT_LEARN"):
+        _an.leans, _an.tilt = [], 0.0
     t = time.perf_counter()
-    s = a.analyze(img)
+    s = _an.analyze(img)
     ms = (time.perf_counter() - t) * 1000
     if s.table is None:
         return Pred(ms=ms)
     return Pred(s.table.corners_px, [b.center for b in s.balls], s.cue_index,
-                s.aim.angle if s.aim else None, a.R, ms, s.table)
+                s.aim.angle if s.aim else None, _an.R, ms, s.table, [b.kind for b in s.balls])
+
+
+_us = None
+
+
+def run_userscript(img) -> Pred:
+    """The browser script's engine on the same frame; its lines are checked
+    separately (Apps/Userscript/test/shots.mjs)."""
+    global _us
+    if _us is None:
+        from .userscript import Engine
+        _us = Engine()
+    r = _us(img)
+    if not r["table"]:
+        return Pred(ms=r["ms"])
+    t = table_from_quad(np.array(r["table"], float), r["R"])
+    for k, p in zip(t.pockets, r["pockets"]):
+        k.center, k.radius, k.hole = np.array(p["t"], float), p["r"], p["hole"]
+    return Pred(t.corners_px, [b["c"] for b in r["balls"]], r["cue"] if r["cue"] >= 0 else None,
+                r["aim"]["angle"] if r["aim"] else None, r["R"], r["ms"], t, [b["raw"] for b in r["balls"]])
 
 
 def legacy_pred(rec: dict) -> Pred:
@@ -116,7 +147,9 @@ def score(lab: dict, p: Pred) -> dict:
     kinds = [b["kind"] for b in lab["balls"]]
     t_cue = kinds.index("cue") if "cue" in kinds else None
     pmap = {i: j for i, j, _ in pairs}
-    r["cue_ok"] = t_cue is not None and p.cue is not None and pmap.get(p.cue) == t_cue
+    if p.kinds is not None:
+        r["kind_ok"] = sum(p.kinds[i] == kinds[j] for i, j, _ in pairs)
+    r["cue_ok"] = p.cue is None if t_cue is None else p.cue is not None and pmap.get(p.cue) == t_cue
     cue_lab = lab.get("cue")
     if not cue_lab or t_cue is None:
         return r
@@ -161,6 +194,9 @@ def score(lab: dict, p: Pred) -> dict:
             op = np.array(t["object_path_px"], float)
             tdir = op[1] - op[0]
         r["object_deg"] = _dir_err(od, tdir)
+    if "object_pocket" in t and t_hit is not None:
+        got = pr.object_path.pocket if pr.object_path is not None and pred_hit_t == t_hit else None
+        r["pot_true"], r["pot_pred"] = t["object_pocket"] is not None, got is not None
     # first cushion bounce of the cue ball before any contact
     tb_pts = None
     if lab.get("source") == "classic-pool":
@@ -219,6 +255,9 @@ def summarize(rows: list[dict]) -> dict:
         "aim_found": round(sum(1 for r in rows if r.get("aim_found")) / max(aim_n, 1), 4),
         "aim_deg": stats("aim_deg"),
         "first_hit_correct": round(sum(r["hit_same"] for r in hit_rows) / max(len(hit_rows), 1), 4) if hit_rows else None,
+        "pot_correct": (lambda q: round(sum(r["pot_true"] == r["pot_pred"] for r in q) / len(q), 4) if q else None)([r for r in rows if "pot_true" in r]),
+        "kind_ok": (lambda q: round(sum(r["kind_ok"] for r in q) / max(1, sum(r["balls_matched"] for r in q)), 4) if q else None)([r for r in rows if "kind_ok" in r]),
+        "first_ball_all": (lambda q: round(sum(bool(r.get("hit_same")) for r in q) / len(q), 4) if q else None)([r for r in rows if r.get("aim_present")]),
         "ghost_px": stats("ghost_px"),
         "object_deg": stats("object_deg"),
         "bounce_px": stats("bounce_px"),
@@ -234,8 +273,13 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--worst", type=int, default=0, help="print the N worst frames by aim/ghost error")
+    ap.add_argument("--rules", action="store_true", help="score the hand-written detector instead of the model")
+    ap.add_argument("--userscript", action="store_true", help="score the browser script's engine (needs node)")
     ap.add_argument("--profile", help="apply a learned game profile (name in profiles.json)")
     a = ap.parse_args()
+    global MODEL
+    if a.rules:
+        MODEL = False
     if a.profile:
         global PROFILE
         from cuepilot.calibrate import load_profiles
@@ -260,7 +304,7 @@ def main():
             p = legacy_pred(rec)
         else:
             img = cv2.imread(os.path.join(a.dataset, lab["image"]), cv2.IMREAD_COLOR)
-            p = run_cuepilot(img)
+            p = run_userscript(img) if a.userscript else run_cuepilot(img)
         rows.append(score(lab, p))
     summ = summarize(rows)
     print(json.dumps(summ, indent=1))

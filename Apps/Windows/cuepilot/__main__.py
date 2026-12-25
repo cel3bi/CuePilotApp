@@ -1,6 +1,7 @@
 """CuePilot for Windows.
 
-  python -m cuepilot live [--window TITLE | --pick] [options]
+  python -m cuepilot                       control panel; finds the game by itself
+  python -m cuepilot live [--window TITLE | --screen N | --region L,T,R,B | --pick] [options]
   python -m cuepilot windows
   python -m cuepilot analyze IMAGE... [--out DIR]
 """
@@ -49,19 +50,25 @@ def _analyze(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="cuepilot")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
     a = sub.add_parser("analyze", help="analyze screenshots and write debug images")
     a.add_argument("images", nargs="+")
     a.add_argument("--out", default="cuepilot_out")
-    sub.add_parser("windows", help="list capturable windows")
-    lv = sub.add_parser("live", help="run the overlay on a window")
+    sub.add_parser("windows", help="list windows and screens")
+    lv = sub.add_parser("live", help="run the overlay without the control panel")
     lv.add_argument("--window", help="part of the window title")
+    lv.add_argument("--screen", type=int, help="watch a whole screen, numbered from 1")
+    lv.add_argument("--region", help="watch a box: left,top,right,bottom in screen px")
+    lv.add_argument("--side", choices=("open", "solids", "stripes", "any"), default="open")
+    lv.add_argument("--banks", action="store_true", help="suggest one-rail banks too")
+    lv.add_argument("--no-lines", action="store_true", help="don't draw the shot being aimed")
+    lv.add_argument("--no-best", action="store_true", help="don't suggest a shot")
     lv.add_argument("--hwnd", type=lambda s: int(s, 0))
     lv.add_argument("--pick", action="store_true", help="pick the window under the cursor after 3 s")
     lv.add_argument("--always", action="store_true", help="draw even when the game is not the foreground window")
     lv.add_argument("--cue-bounces", type=int, default=3)
     lv.add_argument("--object-bounces", type=int, default=2)
-    lv.add_argument("--thickness", type=int, default=2)
+    lv.add_argument("--thickness", type=int, default=0, help="line width in px (0: by ball size)")
     lv.add_argument("--no-cursor", action="store_true", help="never drive the aim from the mouse")
     lv.add_argument("--stats", help="write per-frame timing stats (jsonl) here")
     lv.add_argument("--seconds", type=float, default=0, help="stop after N seconds")
@@ -73,8 +80,18 @@ def main(argv=None) -> int:
     from . import winapi
     winapi.enable_per_monitor_dpi()
     if args.cmd == "windows":
+        for i, (_, rect, dpi) in enumerate(winapi.monitors(), 1):
+            print(f"screen {i}    {rect}  {dpi * 100 // 96}%")
         for hwnd, title, rect in winapi.list_windows():
             print(f"0x{hwnd:08X}  {rect}  {title}")
+        return 0
+    if args.cmd is None:
+        if sys.stdout is None:                  # started without a console
+            from .panel import SETTINGS
+            os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+            sys.stdout = sys.stderr = open(os.path.join(os.path.dirname(SETTINGS), "log.txt"), "w", encoding="utf-8", buffering=1)
+        from .panel import Panel
+        Panel().run()
         return 0
     from .app import run_live
     return run_live(args)

@@ -8,6 +8,8 @@ overlay uses and estimates, in ball radii:
   bounce_inset   distance from the drawn cushion nose to where the ball
                  centre actually reflects (geometry says 1.0)
   contact        centre distance at ball-ball contact (geometry says 2.0)
+  lean           how far the picture of a raised stick turns away from the
+                 shot in 3D games (see aimline.lean)
 
 Estimates are robust medians over shots and are stored per game in
 %APPDATA%/CuePilot/profiles.json.
@@ -21,6 +23,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .aimline import lean
 from .geometry import Table
 
 PROFILE_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "CuePilot", "profiles.json")
@@ -30,6 +33,7 @@ PROFILE_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), 
 class Profile:
     bounce_inset: list = field(default_factory=list)   # observations, in R
     contact: list = field(default_factory=list)        # observations, in R
+    lean: list = field(default_factory=list)           # (lean, stick minus shot, radians)
 
     def value(self, key: str, default: float, min_n: int = 3):
         obs = getattr(self, key)
@@ -39,14 +43,15 @@ class Profile:
 
     def to_json(self):
         return {"bounce_inset": [round(v, 4) for v in self.bounce_inset[-200:]],
-                "contact": [round(v, 4) for v in self.contact[-200:]]}
+                "contact": [round(v, 4) for v in self.contact[-200:]],
+                "lean": [[round(a, 4), round(b, 5)] for a, b in self.lean[-60:]]}
 
 
 def load_profiles() -> dict:
     try:
         with open(PROFILE_PATH, encoding="utf-8") as f:
             raw = json.load(f)
-        return {k: Profile(v.get("bounce_inset", []), v.get("contact", [])) for k, v in raw.items()}
+        return {k: Profile(v.get("bounce_inset", []), v.get("contact", []), v.get("lean", [])) for k, v in raw.items()}
     except (OSError, ValueError):
         return {}
 
@@ -87,13 +92,13 @@ class ShotObserver:
 
     def __init__(self):
         self.state = self.IDLE
-        self.snapshot = None   # (cue centre, object centres, aim angle) in table units
+        self.snapshot = None   # (cue centre, object centres, aim direction) in table units, stick angle on screen
         self.track = []        # cue ball centres (table units) while moving
         self.obj_tracks = {}   # index -> list of centres
         self.still = 0
         self.last = None
 
-    def feed(self, table: Table, cue_img, objects_img, aim_angle_img, R_px: float):
+    def feed(self, table: Table, cue_img, objects_img, aim_angle_img, R_px: float, stick_img=None):
         """Returns a dict of new observations when a shot finishes, else None."""
         if table is None or cue_img is None:
             return None
@@ -104,7 +109,7 @@ class ShotObserver:
             if aim_angle_img is not None:
                 tip = table.to_table(np.asarray(cue_img, float) + 10 * np.array([math.cos(aim_angle_img), math.sin(aim_angle_img)]))
                 a = tip - cue
-                self.snapshot = (cue, objs, a / np.linalg.norm(a))
+                self.snapshot = (cue, objs, a / np.linalg.norm(a), stick_img)
                 self.state = self.AIMING
             elif self.state == self.AIMING and self.snapshot is not None:
                 if np.linalg.norm(cue - self.snapshot[0]) > 0.6 * R:
@@ -136,9 +141,9 @@ class ShotObserver:
 
     def _solve(self, table: Table) -> dict:
         R, L, W = table.R, table.L, table.W
-        cue0, objs0, aim = self.snapshot
+        cue0, objs0, aim, stick = self.snapshot
         tr = np.array(self.track)
-        out = {"bounce_inset": [], "contact": []}
+        out = {"bounce_inset": [], "contact": [], "lean": []}
         # --- first object ball to move (frame index), and its track
         first = None
         for i, t in self.obj_tracks.items():
@@ -155,6 +160,17 @@ class ShotObserver:
             if n1 > 0.05 * R and n2 > 0.05 * R and d1 @ d2 / (n1 * n2) < math.cos(math.radians(4)):
                 seg_breaks.append(k - 1)
         seg_breaks.append(len(tr) - 1)
+        # --- where the cue ball really went, against where the stick seemed to point
+        run = tr[: seg_breaks[1] + 1]
+        run = run[np.linalg.norm(run - run[0], axis=1) > 0.5 * R]
+        if stick is not None and len(run) >= 4 and np.linalg.norm(run[-1] - run[0]) > 6 * R:
+            _, d = _fit_line(run)
+            d = d if d @ (run[-1] - run[0]) > 0 else -d
+            c, e = table.to_img(cue0), table.to_img(cue0 + 10 * R * d)
+            off = stick - math.atan2(e[1] - c[1], e[0] - c[0])
+            off = math.atan2(math.sin(off), math.cos(off))
+            if abs(off) < math.radians(4):
+                out["lean"].append((lean(c, stick, table.corners_px), off))
         # --- cushion bounces: consecutive straight runs meeting near a rail
         segs = []
         for a, b in zip(seg_breaks[:-1], seg_breaks[1:]):

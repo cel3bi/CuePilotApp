@@ -60,3 +60,17 @@ def test_homography_roundtrip():
     H = homography(src, dst)
     q = np.c_[src, np.ones(4)] @ H.T
     assert np.allclose(q[:, :2] / q[:, 2:], dst, atol=1e-9)
+
+
+def test_touching_ball_is_hit_at_once():
+    from cuepilot.geometry import predict_shot, table_from_quad
+    t = table_from_quad(np.array([[100, 100], [900, 100], [900, 500], [100, 500]], float), 12.0)
+    c = np.array([t.L / 2, t.W / 2])
+    for gap in (0.985, 1.0, 1.01):
+        b = c + 2 * t.R * gap * np.array([1.0, 0.0])
+        into, along, away = (np.array([math.cos(math.radians(a)), math.sin(math.radians(a))]) for a in (60, 90, 120))
+        p = predict_shot(t, c, into, [b])
+        assert p.target == 0 and abs(p.cut_angle_deg - 60) < 6
+        assert p.cue_after is not None and p.cue_after.points[-1][1] > c[1]
+        assert predict_shot(t, c, along, [b]).target is None
+        assert predict_shot(t, c, away, [b]).target is None

@@ -7,12 +7,14 @@ cue stick and/or the game's own guide line.
 """
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 
-from .geometry import Pocket, Table, default_pockets, table_from_quad
+from .geometry import Pocket, Table, capture_radius, default_pockets, table_from_quad
 
 # ----------------------------------------------------------------- models
 
@@ -43,6 +45,7 @@ class Aim:
     confidence: float
     stick_tip: np.ndarray | None = None
     length: float = 0.0
+    stick: float | None = None      # the stick's own angle, before any correction
 
 
 @dataclass
@@ -53,6 +56,8 @@ class Scene:
     cue_index: int | None = None
     aim: Aim | None = None
     timings: dict = field(default_factory=dict)
+    kinds: list | None = None       # per ball, two-colour sets mapped to solid/stripe
+    names: dict | None = None       # what the two sides are called
 
     @property
     def cue_ball(self) -> Ball | None:
@@ -313,15 +318,16 @@ def find_cushion_lines(img: np.ndarray, rough: np.ndarray, lab_full: np.ndarray,
     return np.array(quad), [l[2] for l in lines]
 
 
-def detect_pockets(img: np.ndarray, table: Table, bright: float) -> None:
-    """Locate the dark pocket holes around the cushion quad; updates table.pockets."""
+def detect_pockets(img: np.ndarray, table: Table, bright: float, start=None) -> None:
+    """Locate the dark pocket holes around the cushion quad; updates table.pockets.
+    start: pockets to begin from, when something better than the usual spots is known."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     L, W, R = table.L, table.W, table.R
     h, w = gray.shape
     px = table.px_per_unit((L / 2, W / 2))
     dark_thr = min(70.0, 0.4 * bright / 3.0)
     out = []
-    for pk in default_pockets(L, W, R):
+    for pk in start or default_pockets(L, W, R):
         exp_img = table.to_img(pk.center)
         rad = 0.07 * W * px
         x0, y0 = int(max(0, exp_img[0] - rad)), int(max(0, exp_img[1] - rad))
@@ -359,7 +365,9 @@ def detect_pockets(img: np.ndarray, table: Table, bright: float) -> None:
         if not (0.8 * R < r_t < 3.5 * R):
             out.append(pk)
             continue
-        out.append(Pocket(pk.id, ctr_t, r_t * 0.92, True))
+        side = pk.id[1] == "c"
+        off = max(0.0, -ctr_t[1], ctr_t[1] - W) if side else max(0.0, (max(-ctr_t[0], ctr_t[0] - L) + max(-ctr_t[1], ctr_t[1] - W)) / 2)
+        out.append(Pocket(pk.id, ctr_t, capture_radius(r_t, min(off, 0.95 * r_t), R), True, r_t))
     table.pockets = out
 
 
@@ -768,7 +776,7 @@ def detect_balls(img: np.ndarray, fix: TableFix, R_hint: float | None = None, po
         keep = []
         for b in balls:
             t = table.to_table(b.center)
-            if all(np.linalg.norm(t - pk.center) > pk.radius for pk in pockets if pk.detected):
+            if all(np.linalg.norm(t - pk.center) > 0.92 * pk.hole for pk in pockets if pk.detected):
                 keep.append(b)
         balls = keep
     radii = [b.radius for b in balls if b.fit_rms < 1.5]
@@ -903,10 +911,14 @@ def _refine_stick_axis(gray: np.ndarray, c: np.ndarray, adir: np.ndarray, off: f
     return d, int(keep.sum()), float(np.ptp(np.array(tt)[keep]))
 
 
-def detect_aim(img: np.ndarray, cue: Ball, R: float, table: Table | None = None) -> Aim | None:
+def detect_aim(img: np.ndarray, cue: Ball, R: float, table: Table | None = None, hint: float | None = None,
+               tol_deg: float = 9.0) -> Aim | None:
     """Read the aim from the cue stick (behind the ball) and/or a guide line
     (in front of it). Line segments find candidates; cross-section profiles
-    give each structure's width and a sub-pixel axis."""
+    give each structure's width and a sub-pixel axis.
+
+    hint: rough direction the ball will travel (from the model). It settles
+    which line is the aim; the pixels then give the exact angle."""
     h, w = img.shape[:2]
     half = int(16 * R)
     c = cue.center
@@ -1026,6 +1038,22 @@ def detect_aim(img: np.ndarray, cue: Ball, R: float, table: Table | None = None)
                           g=float(guideness)))
     if not found:
         return None
+    if hint is not None:
+        turn = lambda a, b: abs(float(np.angle(np.exp(1j * (a - b)))))
+        tol = np.radians(tol_deg)
+        ahead = [f for f in found if turn(f["angle"], hint) < tol and abs(f["off"]) < 0.4 * R and f["start"] < 3 * R]
+        behind = [f for f in found if turn(f["angle"] + np.pi, hint) < tol and abs(f["off"]) < 0.7 * R and f["start"] > 0.5 * R]
+        weigh = lambda f: f["span"] * f["n"] * (1 - 0.5 * abs(f["off"]) / R)
+        g, st = max(ahead, key=weigh, default=None), max(behind, key=weigh, default=None)
+        if g is None and st is None:
+            return None
+        if g is not None and (st is None or turn(st["angle"] + np.pi, g["angle"]) < np.radians(1.5) or g["span"] > 4 * R):
+            ang, src, f_ = g["angle"], "guide" if st is None else "stick+guide", g
+        else:
+            ang, src, f_ = st["angle"] + np.pi, "stick", st
+        ang = float(np.angle(np.exp(1j * ang)))
+        tip = None if st is None else c - np.array([np.cos(ang), np.sin(ang)]) * st["start"]
+        return Aim(ang, src, float(min(1.0, f_["span"] / (5 * R))), tip, f_["span"])
     # a cue on one side and a guide line on the other: the more guide-like is the guide
     for f in found:
         f["guide"] = f["g"] >= 3.5 and f["start"] < 2.2 * R and abs(f["off"]) < 0.35 * R
@@ -1057,10 +1085,225 @@ def detect_aim(img: np.ndarray, cue: Ball, R: float, table: Table | None = None)
 # ------------------------------------------------------------------ driver
 
 
-class Analyzer:
-    """Stateful analyzer: caches the table, tracks balls, smooths the aim."""
+def _grad_lab(patch: np.ndarray) -> np.ndarray:
+    lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
+    G = np.zeros(lab.shape[:2], np.float32)
+    for k in range(3):
+        G += cv2.magnitude(cv2.Sobel(lab[..., k], cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(lab[..., k], cv2.CV_32F, 0, 1, ksize=3))
+    return G / 8.0
 
-    def __init__(self):
+
+def _rail_edges(img, a, b, n, long: bool, offs):
+    """How strong and how continuous an edge is along a rail, for lines
+    parallel to a-b at each offset: the median step across the line."""
+    ts = np.r_[np.linspace(0.12, 0.42, 14), np.linspace(0.58, 0.88, 14)] if long else np.linspace(0.2, 0.8, 24)
+    P = ((a + (b - a) * ts[:, None])[:, None] + offs[None, :, None] * n).astype(np.float32)
+    v = cv2.remap(img, P[..., 0], P[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+    return np.median(np.linalg.norm(v[:, 3:] - v[:, :-3], axis=2), axis=0)
+
+
+def fit_ball(img, c, r0):
+    """(centre, radius, support, rms) of the round outline at c, or None."""
+    h, w = img.shape[:2]
+    pad = int(math.ceil(1.6 * r0)) + 3
+    x0, y0 = max(0, int(c[0]) - pad), max(0, int(c[1]) - pad)
+    x1, y1 = min(w, int(c[0]) + pad + 1), min(h, int(c[1]) + pad + 1)
+    if x1 - x0 < 6 or y1 - y0 < 6:
+        return None
+    f = _refine_center_grad(_grad_lab(img[y0:y1, x0:x1]), c - (x0, y0), r0)
+    if f is None or np.hypot(*(f[0] + (x0, y0) - c)) >= 0.4 * r0:
+        return None
+    return f[0] + (x0, y0), f[1], f[2], f[3]
+
+
+def _two_to_one(sides):
+    """Of the edges near each side of a rectangle, the four best supported
+    together, with a little extra for a table twice as long as wide."""
+    n = [np.array([-q[1][1], q[1][0]]) for q in sides[:2]]
+    a, b = [np.array([s for s, _ in q[3]]) for q in sides[:4:2]], [np.array([s for s, _ in q[3]]) for q in sides[1:4:2]]
+    w = np.abs(np.subtract.outer(*[np.array([p @ n[0] for _, p in q[3]]) for q in sides[:4:2]]))
+    l = np.abs(np.subtract.outer(*[np.array([p @ n[1] for _, p in q[3]]) for q in sides[1:4:2]]))
+    v = np.add.outer(np.add.outer(*a), np.add.outer(*b)) + 0.3 * np.exp(
+        -0.5 * ((l[None, None] / np.maximum(w, 1)[..., None, None] - 2) / 0.025) ** 2)
+    i, k, j, m = np.unravel_index(int(np.argmax(v)), v.shape)
+    return float(v.max()), [q[3][x][1] for q, x in zip(sides, (i, j, k, m))]
+
+
+def settle_quad(img: np.ndarray, quad: np.ndarray, R: float):
+    """Put cushion lines that rest on nothing onto something visible.
+    Returns (quad, True if it's a true rectangle).
+
+    A cushion is a visible edge, so each line may move a cushion's width to
+    find one, the nearer the better. And a table seen straight on is a
+    rectangle: if one fits what's visible as well as the four free lines do,
+    it's the better answer. Most tables are twice as long as wide, which
+    settles which of two edges is the cushion's nose and which its back."""
+    quad = np.asarray(quad, float)
+    far = max(1.6 * R, 0.024 * np.linalg.norm(quad[1] - quad[0]))
+    offs = np.arange(-far - 0.75, far + 0.76, 0.5)
+    at = offs[:-3] + 0.75
+    prior = np.exp(-0.5 * (at / (0.75 * far)) ** 2)
+    mid = quad.mean(0)
+
+    def side(i, d=None):
+        """(point, direction, support) of the best line, and [(support, point)] of every edge near it"""
+        a, b = quad[i], quad[(i + 1) % 4]
+        if d is not None:                                  # same middle and length, new direction
+            m, h = (a + b) / 2, np.linalg.norm(b - a) / 2 * d
+            a, b = m - h, m + h
+        u = (b - a) / np.linalg.norm(b - a)
+        n = np.array([-u[1], u[0]])
+        n = -n if (mid - a) @ n > 0 else n
+        e = _rail_edges(img, a, b, n, i % 2 == 0, offs)
+        s = e / (e + 2 + 0.1 * e.max() + 1.5 * np.percentile(e, 30)) * prior          # against how rough the picture is there
+        k = int(np.argmax(s))
+        top = [j for j in range(1, len(s) - 1) if s[j] >= s[j - 1] and s[j] > s[j + 1] and s[j] > 0.15]
+        top = sorted(set(top) | {k}, key=lambda j: -s[j])[:6]
+        return a + n * at[k], u, float(s[k]), [(float(s[j]), a + n * at[j]) for j in top]
+
+    free = [side(i) for i in range(4)]
+    dirs = [f[1] for f in free]
+    # turned so that all four should agree
+    t = [math.atan2(d[1], d[0]) - i * math.pi / 2 for i, d in enumerate(dirs)]
+    s = 1 if abs(math.sin(t[1] - t[0])) < 0.5 and math.cos(t[1] - t[0]) > 0 else -1
+    t = [math.atan2(d[1], d[0]) - s * i * math.pi / 2 for i, d in enumerate(dirs)]
+    t = [t[0] + math.atan2(math.sin(x - t[0]), math.cos(x - t[0])) for x in t]
+    best, flat, score = free, False, sum(q[2] for q in free)
+    if max(t) - min(t) < math.radians(5):
+        square = round(np.median(t) / (math.pi / 2)) * math.pi / 2
+        tries = ([square] if abs(np.median(t) - square) < math.radians(2.5) else []) + t
+        for x in tries:
+            r = [side(i, np.array([math.cos(x + s * i * math.pi / 2), math.sin(x + s * i * math.pi / 2)])) for i in range(4)]
+            v, pick = _two_to_one(r)
+            if v + (0.0 if flat else 0.25) > score:
+                best, flat, score = [(p, q[1]) for p, q in zip(pick, r)], True, v
+    out = [_intersect((best[i - 1][0], best[i - 1][1]), (best[i][0], best[i][1])) for i in range(4)]
+    if any(p is None for p in out):
+        return quad, False
+    return (_noses(img, quad, np.array(out)) if flat else np.array(out)), flat
+
+
+def _twice(q) -> float:
+    """1 for a rectangle twice as long as wide, falling to 0 a few percent off."""
+    a = np.linalg.norm(q[1] - q[0]) / np.linalg.norm(q[2] - q[1])
+    return math.exp(-0.5 * ((a - 2) / 0.025) ** 2)
+
+
+def _noses(img, quad, rect):
+    """Cushions are the same width on all four sides. Where a nose edge and a
+    back edge show up the same distance apart all round, the inner one is the
+    nose, however faint: cloth-covered cushions barely differ from the bed."""
+    L = np.linalg.norm(rect[1] - rect[0])
+    far, wide = 0.024 * L + 1, 0.036 * L
+    offs = np.arange(-far - 0.75, far + wide + 3, 0.5)
+    at = offs[:-3] + 0.75
+    m = int((at <= far).sum())
+    c, lines, inner, outer = quad.mean(0), [], [], []
+    for i in range(4):
+        a, b = rect[i], rect[(i + 1) % 4]
+        u = (b - a) / np.linalg.norm(b - a)
+        n = np.array([-u[1], u[0]])
+        n = -n if (c - a) @ n > 0 else n
+        k = ((quad[i] + quad[(i + 1) % 4]) / 2 - a) @ n                # measured from the model's own line
+        a, b = a + n * k, b + n * k
+        e = _rail_edges(img, a, b, n, i % 2 == 0, offs)
+        e = e / (e + 1.5 + 1.5 * np.percentile(e, 40))
+        inner.append(e[:m] * np.exp(-0.5 * (at[:m] / (0.75 * far)) ** 2))
+        outer.append(np.lib.stride_tricks.sliding_window_view(np.pad(e, 2, mode="edge"), 5).max(1))
+        lines.append((a, u, n))
+    ws = np.arange(int(0.026 * L), int(2 * wide))
+    g = np.array([[np.sqrt(inner[i] * outer[i][k:k + m]) for i in range(4)] for k in ws])
+    v = g.max(2)
+    j = int(np.argmax(v.sum(1)))
+    p = [(a + n * at[k], u) for (a, u, n), k in zip(lines, g[j].argmax(1))]
+    out = np.array([_intersect(p[i - 1], p[i]) for i in range(4)])
+    # surer when it makes the table 2:1, less sure when it already was
+    return out if v[j].min() > 0.6 and v[j].sum() + 0.4 * (_twice(out) - _twice(rect)) > 3.4 else rect
+
+
+def refine_nose(img: np.ndarray, quad: np.ndarray, reach: float = 0.0055, turn: float = 1.5) -> np.ndarray:
+    """Slide each cushion line onto the strongest edge within `reach` of the
+    table's length. The model already chose the line, so the search is short."""
+    side = np.linalg.norm(quad[1] - quad[0])
+    d = max(2.0, reach * side)
+    offs = np.arange(-d - 1.5, d + 1.51, 0.5)
+    f = img.astype(np.float32)
+    c0 = quad.mean(0)
+    lines = []
+    for i in range(4):
+        a, b = quad[i], quad[(i + 1) % 4]
+        u = (b - a) / np.linalg.norm(b - a)
+        n = np.array([-u[1], u[0]])
+        n = -n if (c0 - a) @ n > 0 else n
+        ts = np.r_[np.linspace(0.12, 0.42, 14), np.linspace(0.58, 0.88, 14)] if i % 2 == 0 else np.linspace(0.2, 0.8, 24)
+        P = (a + (b - a) * ts[:, None])[:, None] + offs[None, :, None] * n
+        prof = _bilinear(f, P[..., 0], P[..., 1])
+        g = np.linalg.norm(prof[:, 3:] - prof[:, :-3], axis=2)         # step over 1.5 px
+        o = offs[:-3] + 0.75
+        # vote across profiles: the nose is the same offset along the whole rail
+        w = np.median(g, axis=0) * np.exp(-0.5 * (o / (0.75 * d)) ** 2)
+        k = int(np.argmax(w))
+        if w[k] < 6 or k in (0, len(w) - 1):
+            lines.append((a, u))
+            continue
+        lo, hi = max(0, k - 3), min(len(o), k + 4)
+        j = g[:, lo:hi].argmax(1) + lo
+        ok = g[np.arange(len(ts)), j] > 0.5 * w[k]
+        if ok.sum() < 8:
+            lines.append((a + n * o[k], u))
+            continue
+        fr = np.zeros(len(j))
+        m = (j > 0) & (j < g.shape[1] - 1)
+        y0, y1, y2 = (g[np.arange(len(j)), np.clip(j + q, 0, g.shape[1] - 1)] for q in (-1, 0, 1))
+        den = y0 - 2 * y1 + y2
+        fr[m & (den < -1e-6)] = np.clip(0.5 * (y0 - y2)[m & (den < -1e-6)] / den[m & (den < -1e-6)], -0.5, 0.5)
+        pts = a + (b - a) * ts[:, None] + n * (o[j] + 0.5 * fr)[:, None]
+        fit = _fit_line_ransac(pts[ok], tol=0.8, min_frac=0.4)
+        if fit is None or abs(fit[1] @ u) < np.cos(np.radians(turn)):
+            lines.append((a + n * o[k], u))
+        else:
+            lines.append((fit[0], fit[1]))
+    out = [_intersect(lines[i - 1], lines[i]) for i in range(4)]
+    if any(p is None for p in out):
+        return quad
+    out = np.array(out)
+    return out if np.abs(out - quad).max() < 3 * d + 2 else quad
+
+
+@dataclass
+class Board:
+    """One reading of the board. Never changed after it's made, so the aim
+    thread can use it while the next one is being read."""
+    table: Table
+    raw_quad: np.ndarray            # corners as the model gave them
+    balls: list
+    cue: int | None
+    R: float
+    hint: float | None              # rough aim, image radians
+    kinds: list                     # per ball, two-colour sets mapped to solid/stripe
+    names: dict                     # what the two sides are called
+    shape: tuple
+    read: object = None
+    sure: bool = False              # the hint was checked against the pixels
+
+
+class Analyzer:
+    """Stateful analyzer: finds the board once, re-reads it when it changes,
+    and reads the aim on every frame.
+
+    model: "auto" uses the trained recogniser when its files are present and
+    falls back to the hand-written detector; True insists on it; False skips it.
+    """
+
+    def __init__(self, model="auto"):
+        self.net = None
+        if model:
+            from .boardnet import BoardNet, model_dir
+            if model is True or model_dir():
+                self.net = BoardNet()
+        self.board: Board | None = None
+        self.teams = None
+        self.hint = None
         self.fix: TableFix | None = None
         self.R: float | None = None
         self.frame_shape = None
@@ -1069,40 +1312,192 @@ class Analyzer:
         self.cue: int | None = None
         self.ball_time = 0.0
         self.cue_patch = None
+        self.tilt = 0.0                 # how far a raised stick's picture leans in this game, see aimline.lean
+        self.leans: list = []
+        self.lost = True                # no aim being followed right now: worth a thorough look
+        self._rest = 0.0                # when the next one may start
 
     def reset(self):
+        self.board = self.teams = self.hint = None
+        self._rest = 0.0
         self.fix = None
         self.R = None
         self.balls, self.cue = [], None
+
+    # ------------------------------------------------------ trained model
+    def read_board(self, img: np.ndarray) -> Board | None:
+        """Read table, balls and rough aim. None if there's no board."""
+        old = self.board if self.board is not None and self.board.shape == img.shape else None
+        rd = self.net.read(img, old.raw_quad, 2) if old is not None else None
+        if rd is None or rd.line_conf < 0.45:
+            f = self.net.find(img)
+            rd = self.net.read(img, f[0]) if f is not None else None
+        if rd is None or rd.line_conf < 0.3 or (len(rd.balls) == 0 and len(rd.pockets) < 3):
+            self.board = None
+            return None
+        same = old is not None and np.abs(rd.quad - old.raw_quad).max() < 1.5
+        # sub-pixel centres from the full-resolution outline
+        r0 = float(np.median([b[1] for b in rd.balls])) if rd.balls else float(np.linalg.norm(rd.quad[1] - rd.quad[0])) / 45
+        if same:
+            table, raw = old.table, old.raw_quad
+        else:
+            q, flat = settle_quad(img, rd.quad, r0)
+            table, raw = table_from_quad(refine_nose(img, q, turn=0.3 if flat else 1.5)), rd.quad
+        balls = []
+        h, w = img.shape[:2]
+        for c, r, kind, score, probs in rd.balls:
+            c = np.asarray(c, float)
+            if not (-3 <= c[0] < w + 3 and -3 <= c[1] < h + 3):
+                continue
+            fit = fit_ball(img, c, r0) if r0 >= 3.5 else None
+            b = Ball(c, r0, kind, float(probs[0]), float(probs[1]), 99.0, 0)
+            if fit is not None:
+                b = Ball(fit[0], fit[1], kind, float(probs[0]), float(probs[1]), fit[3], fit[2])
+            if old is not None:                      # a ball lying still: average the jitter away
+                p = next((o.center for o in old.balls if np.hypot(*(o.center - b.center)) < max(0.8, 0.06 * r0)), None)
+                if p is not None:
+                    b.center = p + 0.4 * (b.center - p)
+            balls.append(b)
+        fitted = [b.radius for b in balls if b.fit_rms < 1.5]
+        R = float(np.median(fitted)) if fitted else r0
+        if same and abs(R / old.R - 1) < 0.02:
+            R = old.R
+        else:
+            table.R = R / table.px_per_unit((table.L / 2, table.W / 2))
+            seen = default_pockets(table.L, table.W, table.R)
+            for p, _ in rd.pockets:                  # start each pocket where the model saw it
+                q = np.asarray(table.to_table(p), float)
+                k = min(seen, key=lambda k: float(np.hypot(*(k.center - q))))
+                if np.hypot(*(k.center - q)) < 2.5 * table.R:
+                    k.center = q
+            detect_pockets(img, table, float(np.median(img.sum(axis=2)[::16, ::16])), seen)
+        cue = next((i for i, b in enumerate(balls) if b.kind == "cue"), None)
+        if self.teams is None:
+            from .teams import Teams
+            self.teams = Teams()
+        kinds = self.teams(img, balls)
+        hint = rd.aim if rd.aim_conf > 0.4 else None
+        if cue is not None and self.lost:
+            hint = self._rough_aim(img, balls[cue].center, R, hint, self.touching(balls, cue, R))
+        self.board = Board(table, raw, balls, cue, R, hint, kinds, self.teams.names, img.shape, rd, self.lost)
+        self.R, self.balls, self.cue = R, balls, cue
+        self.fix = TableFix(table, None, table.corners_px, [rd.line_conf], rd.line_conf)
+        self.frame_shape = img.shape
+        return self.board
+
+    def read_aim(self, img, board: Board, hint: float | None, slop: float = 7.0) -> Aim | None:
+        """Exact aim near a rough direction, or None if no line is there."""
+        if hint is None or board.cue is None:
+            return None
+        from .aimline import chosen, fit_aim, good_guide, lean, tilt_from
+        c, quad = board.balls[board.cue].center, board.table.corners_px
+        r = fit_aim(img, c, board.R, hint, slop=slop, quad=quad, tilt=self.tilt, touching=self.touching(board.balls, board.cue, board.R))
+        if r is None or r[2] < 0.25 or chosen(r, board.R) < 1.8:
+            return None
+        angle, source, score, guide, stick = r
+        if stick is not None and stick.score > 0.8 and stick.span > 6 * board.R and good_guide(guide, board.R):
+            d = math.atan2(math.sin(stick.angle - guide.angle), math.cos(stick.angle - guide.angle))
+            x = lean(c, stick.angle, quad)
+            if abs(d) < math.radians(4) and (not self.leans or abs(x - self.leans[-1][0]) > 0.01):
+                self.leans = self.leans[-59:] + [(x, d)]
+                self.tilt = tilt_from(self.leans) or self.tilt
+        return Aim(angle, source, score, stick=None if stick is None else stick.angle)
+
+    def find_aim(self, img, board: Board) -> Aim | None:
+        """Exact aim from the board's rough one.
+        None when there's no line to measure: a guess isn't worth drawing."""
+        return self.read_aim(img, board, board.hint)
+
+    @staticmethod
+    def touching(balls, cue, R) -> bool:
+        return any(i != cue and np.hypot(*(b.center - balls[cue].center)) < 2.5 * R for i, b in enumerate(balls))
+
+    def _rough_aim(self, img, c, R, hint, touching):
+        """The model's rough aim, checked against the pixels. If no clear line
+        runs that way, look all the way round the ball for one."""
+        from .aimline import chosen, fit_aim, good_guide, sweep
+        have = 0.0
+        if hint is not None:
+            r = fit_aim(img, c, R, hint, touching=touching)
+            if r is not None:
+                have = chosen(r, R)
+                if have > 6 and (r[1] != "guide" or not touching and r[4] is not None and good_guide(r[3], R)):
+                    return r[0]
+                if r[1] == "guide":                         # could be the object ball's path; a stick settles it
+                    have *= 0.5
+        t = time.perf_counter()
+        if t < self._rest:
+            return hint
+        s = sweep(img, c, R, hint)
+        self._rest = 4 * time.perf_counter() - 3 * t                # a quarter of the time at most
+        if s is None or s[1] <= have + 0.3:
+            return hint
+        if not touching:                                    # found a steeply raised stick? the guide may be a few degrees off it
+            r = fit_aim(img, c, R, s[0], slop=16.0, touching=False)
+            if r is not None and r[1] == "guide" and good_guide(r[3], R):
+                return r[0]
+        return s[0]
+
+    def scene(self, board: Board, aim: Aim | None, timings: dict) -> "Scene":
+        return Scene(board.table, None, board.balls, board.cue, aim, timings, board.kinds, board.names)
+
+    def _analyze_model(self, img: np.ndarray, want_aim: bool) -> Scene:
+        import time
+        t0 = time.perf_counter()
+        b = self.read_board(img)
+        t1 = time.perf_counter()
+        if b is None:
+            return Scene(None, timings={"total": (t1 - t0) * 1000})
+        aim = None
+        if want_aim and b.hint is not None and b.cue is not None:
+            aim = self.find_aim(img, b)
+        self.hint = aim.angle if aim is not None else None
+        t2 = time.perf_counter()
+        self.ball_time = t2
+        return self.scene(b, aim, {"balls": (t1 - t0) * 1000, "aim": (t2 - t1) * 1000, "total": (t2 - t0) * 1000})
+
+    @staticmethod
+    def patch(img, board: Board):
+        """Small grey cut-out of the cue ball, to notice it moving."""
+        b = board.balls[board.cue]
+        r = int(board.R * 0.7)
+        x, y = int(b.center[0]), int(b.center[1])
+        return cv2.cvtColor(img[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1], cv2.COLOR_BGR2GRAY).astype(np.int16)
+
+    @staticmethod
+    def moved(a, b) -> bool:
+        return a is None or b is None or a.shape != b.shape or np.abs(a - b).mean() > 12
 
     def _cue_patch(self, img):
         b = self.balls[self.cue]
         r = int(self.R * 0.7)
         x, y = int(b.center[0]), int(b.center[1])
-        p = img[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1]
-        return cv2.cvtColor(p, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        return cv2.cvtColor(img[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1], cv2.COLOR_BGR2GRAY).astype(np.int16)
 
     def analyze_live(self, img: np.ndarray, ball_period: float = 0.12) -> Scene:
-        """Per-frame entry point: aim every frame, balls when stale or moved."""
+        """Per-frame entry point: aim every frame, balls when stale or moved.
+        (The live app reads the board on its own thread; see session.py.)"""
         import time
         now = time.perf_counter()
         stale = self.fix is None or self.frame_shape != img.shape or self.cue is None or not self.balls
-        if not stale and now - self.ball_time > ball_period:
-            stale = True
-        if not stale and self.cue_patch is not None:
-            cur = self._cue_patch(img)
-            if cur.shape != self.cue_patch.shape or np.abs(cur - self.cue_patch).mean() > 12:
-                stale = True
-        if stale:
-            sc = self.analyze(img)
-            if self.cue is not None:
-                self.cue_patch = self._cue_patch(img)
-            return sc
-        t0 = time.perf_counter()
-        aim = detect_aim(img, self.balls[self.cue], self.R, self.fix.table)
-        tm = {"aim": (time.perf_counter() - t0) * 1000}
-        tm["total"] = tm["aim"]
-        return Scene(self.fix.table, self.fix.felt, self.balls, self.cue, aim, tm)
+        stale = stale or now - self.ball_time > ball_period or self.moved(self._cue_patch(img), self.cue_patch)
+        if not stale:
+            t0 = time.perf_counter()
+            if self.net is not None:
+                # follow the last angle; when the line isn't there any more, look again
+                aim = self.read_aim(img, self.board, self.hint, 9.0)
+                if aim is not None and aim.confidence >= 0.6:
+                    self.hint = aim.angle
+                    ms = (time.perf_counter() - t0) * 1000
+                    return self.scene(self.board, aim, {"aim": ms, "total": ms})
+            else:
+                aim = detect_aim(img, self.balls[self.cue], self.R, self.fix.table)
+                ms = (time.perf_counter() - t0) * 1000
+                return Scene(self.fix.table, self.fix.felt, self.balls, self.cue, aim, {"aim": ms, "total": ms})
+        sc = self.analyze(img)
+        if self.cue is not None:
+            self.cue_patch = self._cue_patch(img)
+        return sc
 
     def _table_still_valid(self, img: np.ndarray) -> bool:
         fix = self.fix
@@ -1123,6 +1518,10 @@ class Analyzer:
 
     def analyze(self, img: np.ndarray, *, want_aim: bool = True) -> Scene:
         import time
+        if self.net is not None:
+            if self.frame_shape is not None and self.frame_shape != img.shape:
+                self.reset()
+            return self._analyze_model(img, want_aim)
         t0 = time.perf_counter()
         tm = {}
         if self.fix is None or self.frame_shape != img.shape:

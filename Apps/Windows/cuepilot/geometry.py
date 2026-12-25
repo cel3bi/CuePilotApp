@@ -6,6 +6,7 @@ cushion-nose rectangle is [0, L] x [0, W]; a ball centre is confined to
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -20,6 +21,18 @@ class Pocket:
     center: np.ndarray  # table units
     radius: float       # capture radius: the ball centre is gone once inside
     detected: bool = False
+    hole: float = 0.0   # radius of the drawn hole
+
+
+def capture_radius(hole: float, offset: float, R: float) -> float:
+    """Capture radius of a hole whose centre sits `offset` outside the nose line.
+
+    The cushion ends where the hole cuts the nose line (the jaw tips). A ball
+    centre runs R inside that line, and is lost from the point level with a
+    jaw tip, so the cushion can't reflect it inside the mouth.
+    """
+    tip = math.sqrt(max(hole * hole - offset * offset, (0.8 * R) ** 2))
+    return math.hypot(tip, R + offset)
 
 
 @dataclass
@@ -59,8 +72,8 @@ def apply_h(H: np.ndarray, pts) -> np.ndarray:
 
 
 def default_pockets(L: float, W: float, R: float) -> list[Pocket]:
-    corner_off = 0.55 * R
-    side_off = 0.9 * R
+    corner_off = 0.45 * R
+    side_off = 0.7 * R
     pos = {
         "tl": (-corner_off, -corner_off),
         "tc": (L / 2, -side_off),
@@ -69,24 +82,29 @@ def default_pockets(L: float, W: float, R: float) -> list[Pocket]:
         "bc": (L / 2, W + side_off),
         "bl": (-corner_off, W + corner_off),
     }
-    return [Pocket(k, np.array(v, float), (1.75 if k[1] != "c" else 1.55) * R) for k, v in pos.items()]
+    out = []
+    for k, v in pos.items():
+        side = k[1] == "c"
+        hole = (1.7 if side else 1.95) * R
+        out.append(Pocket(k, np.array(v, float), capture_radius(hole, side_off if side else corner_off, R), False, hole))
+    return out
 
 
 # ---------------------------------------------------------------- ray math
 
-def _ray_circle(p, d, c, r) -> float:
-    """Smallest t > 0 with |p + t d - c| = r (entering), inf if none."""
-    f = p - c
-    b = float(f @ d)
-    cc = float(f @ f) - r * r
-    disc = b * b - cc
-    if disc < 0:
-        return np.inf
-    s = np.sqrt(disc)
-    t0 = -b - s
-    if t0 > EPS:
-        return t0
-    return np.inf
+def _ray_circle(px, py, dx, dy, cx, cy, r, slack: float = 0.0) -> float:
+    """Smallest t with |p + t d - c| = r (entering), inf if none. A start
+    inside the circle counts as t = 0 if it heads in by more than `slack`."""
+    fx, fy = px - cx, py - cy
+    b = fx * dx + fy * dy
+    cc = fx * fx + fy * fy - r * r
+    if cc <= 0:
+        return 0.0 if b < -1e-9 - slack else math.inf
+    q = b * b - cc
+    if q < 0:
+        return math.inf
+    t = -b - math.sqrt(q)
+    return t if t > EPS else math.inf
 
 
 @dataclass
@@ -97,6 +115,7 @@ class Trace:
     ghost: np.ndarray | None = None
     pocket: str | None = None
     bounces: int = 0
+    heading: tuple = (0.0, 0.0)  # direction at the end
 
 
 def trace(table: Table, start, direction, obstacles=(), max_bounces: int = 3,
@@ -106,63 +125,54 @@ def trace(table: Table, start, direction, obstacles=(), max_bounces: int = 3,
     obstacles: sequence of ball centres (table units) the moving ball can hit.
     Cushions reflect the centre off the lines R from the cushion nose.
     """
-    L, W, R = table.L, table.W, table.R
-    inset = table.bounce_inset if table.bounce_inset is not None else R
-    contact = table.contact if table.contact is not None else 2 * R
-    p = np.asarray(start, float).copy()
-    d = np.asarray(direction, float)
-    n = np.linalg.norm(d)
+    # plain floats: the advisor calls this hundreds of times per board
+    L, W, R = float(table.L), float(table.W), float(table.R)
+    inset = float(table.bounce_inset) if table.bounce_inset is not None else R
+    contact = float(table.contact) if table.contact is not None else 2 * R
+    px, py = float(start[0]), float(start[1])
+    dx, dy = float(direction[0]), float(direction[1])
+    n = math.hypot(dx, dy)
+    pts = [np.array([px, py])]
     if n < EPS:
-        return Trace([p.copy()], "length")
-    d = d / n
+        return Trace(pts, "length")
+    dx, dy = dx / n, dy / n
     remaining = max_length if max_length is not None else 3.0 * L
-    pts = [p.copy()]
-    obs = [np.asarray(o, float) for o in obstacles]
-    lo = np.array([inset, inset])
-    hi = np.array([L - inset, W - inset])
+    obs = [(float(o[0]), float(o[1])) for o in obstacles]
+    holes = [(float(k.center[0]), float(k.center[1]), float(k.radius) + pocket_slack) for k in table.pockets]
     bounces = 0
     for _ in range(max_bounces + 2):
         t_best, kind, idx = remaining, "length", None
-        for i, c in enumerate(obs):
-            t = _ray_circle(p, d, c, contact)
+        for i, (cx, cy) in enumerate(obs):
+            t = _ray_circle(px, py, dx, dy, cx, cy, contact, 0.01 * contact)     # balls may start out touching
             if t < t_best:
                 t_best, kind, idx = t, "ball", i
-        for i, pk in enumerate(table.pockets):
-            t = _ray_circle(p, d, pk.center, pk.radius + pocket_slack)
+        for i, (cx, cy, r) in enumerate(holes):
+            t = _ray_circle(px, py, dx, dy, cx, cy, r)
             if t < t_best:
                 t_best, kind, idx = t, "pocket", i
-        t_wall, normal_axes = np.inf, []
-        for ax in (0, 1):
-            if d[ax] > EPS:
-                t = (hi[ax] - p[ax]) / d[ax]
-            elif d[ax] < -EPS:
-                t = (lo[ax] - p[ax]) / d[ax]
-            else:
-                continue
-            t = max(t, 0.0)
-            if t < t_wall - 1e-9:
-                t_wall, normal_axes = t, [ax]
-            elif abs(t - t_wall) <= 1e-9:
-                normal_axes.append(ax)
-        if t_wall < t_best:
-            t_best, kind = t_wall, "wall"
-        q = p + d * t_best
-        pts.append(q.copy())
+        tx = max(0.0, ((L - inset if dx > 0 else inset) - px) / dx) if abs(dx) > EPS else math.inf
+        ty = max(0.0, ((W - inset if dy > 0 else inset) - py) / dy) if abs(dy) > EPS else math.inf
+        if min(tx, ty) < t_best:
+            t_best, kind = min(tx, ty), "wall"
+        px, py = px + dx * t_best, py + dy * t_best
+        q = np.array([px, py])
+        pts.append(q)
         if kind == "ball":
-            return Trace(pts, "ball", idx, q.copy(), None, bounces)
+            return Trace(pts, "ball", idx, q.copy(), None, bounces, (dx, dy))
         if kind == "pocket":
             pk = table.pockets[idx]
-            pts.append(pk.center.copy())
+            pts.append(np.asarray(pk.center, float).copy())
             return Trace(pts, "pocket", None, None, pk.id, bounces)
         if kind == "length":
             return Trace(pts, "length", bounces=bounces)
         if bounces >= max_bounces:
             return Trace(pts, "bounces", bounces=bounces)
-        for ax in normal_axes:
-            d[ax] = -d[ax]
+        if tx <= ty + 1e-9:
+            dx = -dx
+        if ty <= tx + 1e-9:
+            dy = -dy
         remaining -= t_best
         bounces += 1
-        p = q
     return Trace(pts, "bounces", bounces=bounces)
 
 
@@ -195,8 +205,7 @@ def predict_shot(table: Table, cue_ball, aim_dir, object_balls, *, cue_bounces: 
     line = obj - ghost
     line /= max(np.linalg.norm(line), EPS)
     # cue direction at contact (after any bounces)
-    seg = np.asarray(cue.points[-1]) - np.asarray(cue.points[-2])
-    din = seg / max(np.linalg.norm(seg), EPS)
+    din = np.array(cue.heading)
     others = [b for i, b in enumerate(objs) if i != cue.hit]
     pred.ghost = ghost
     pred.target = cue.hit
@@ -232,7 +241,9 @@ def table_from_quad(quad_px: np.ndarray, R_px: float | None = None) -> Table:
     H = homography(dst, q)
     R = R_px if R_px else L / 45.0
     t = Table(H, L, W, R, corners_px=q)
-    t.pockets = default_pockets(L, W, R)
+    if R_px:
+        t.R = R_px / t.px_per_unit((L / 2, W / 2))  # differs from R_px on a tilted table
+    t.pockets = default_pockets(L, W, t.R)
     return t
 
 
