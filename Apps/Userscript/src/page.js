@@ -73,7 +73,9 @@
     }
     if (opt.lines && r.lines) {
       const L = r.lines, bad = r.status === "wrong ball" || r.status === "scratch";
-      stroke(L.object, bad ? C.bad : on ? C.good : C.obj); stroke(L.after, C.after, lw * 0.7); stroke(L.cue, bad ? C.bad : C.aim);
+      // every cushion makes the rest fainter: spin and speed change what a ball does after one, and the picture can't show them
+      const path = (pts, n, col, was = 0) => { if (pts) for (let k = n; k >= 0; k--) { g.globalAlpha = [1, 0.62, 0.36, 0.24][Math.min(k + was, 3)]; stroke(k === n ? pts.slice(k) : pts.slice(k, k + 2), col); } g.globalAlpha = 1; };
+      path(L.object, L.bounces[1], bad ? C.bad : on ? C.good : C.obj, L.bounces[0]); stroke(L.after, C.after, lw * 0.7); path(L.cue, L.bounces[0], bad ? C.bad : C.aim);
       if (L.ghost) ring(L.ghost, r.R, bad ? C.bad : C.aim);
     }
   }
@@ -88,10 +90,10 @@
     if (r.cue < 0) return ["Can't see the cue ball", ""];
     const s = r.shots && r.shots[0], tip = s ? `${kindName(r, s.target)} to ${pocketName(r, s.pocket)}${s.rail ? ", one rail" : ""}` : "No clear pot";
     if (!r.aim) return [tip, s ? `±${s.margin.toFixed(1)}°` : ""];
-    if (r.status === "scratch") return ["Scratch", tip];
-    if (r.status === "wrong ball") return ["Wrong ball first", tip];
+    if (r.status === "scratch") return ["Scratch", s ? "Easiest: " + tip : tip];
+    if (r.status === "wrong ball") return ["Wrong ball first", s ? "Easiest: " + tip : tip];
     if (r.status === "pot") return ["On target", `${kindName(r, r.lines.target)} to ${pocketName(r, r.lines.pocket)}`];
-    return [s && r.turn !== null ? `Turn ${r.turn > 0 ? "↻" : "↺"} ${Math.abs(r.turn).toFixed(1)}°` : "No clear pot", tip];
+    return [s && r.turn !== null ? `Turn ${r.turn > 0 ? "↻" : "↺"} ${Math.abs(r.turn).toFixed(1)}°` : "No clear pot", s ? tip : ""];
   }
 
   // ----------------------------------------------------------- panel
@@ -109,11 +111,24 @@ button[aria-pressed=true]{background:#1f7a48;border-color:#35e07a}.g{display:gri
     const q = (s) => r.querySelector(s), box = q(".p");
     const put = () => { opt.x = Math.max(0, Math.min(innerWidth - 216, opt.x)); opt.y = Math.max(0, Math.min(innerHeight - 40, opt.y)); box.style.left = opt.x + "px"; box.style.top = opt.y + "px"; };
     const sync = () => { r.querySelectorAll("[data-side]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.side === opt.side)); r.querySelectorAll("[data-t]").forEach((b) => b.setAttribute("aria-pressed", !!opt[b.dataset.t])); };
-    r.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.side) { opt.side = b.dataset.side; opt.pin = null; } else if (b.dataset.t) opt[b.dataset.t] = !opt[b.dataset.t]; else if (b.dataset.a === "stop") return stop(); else box.classList.toggle("c"); sync(); save(); });
-    q(".t").addEventListener("pointerdown", (e) => { if (e.target.closest("button")) return; const dx = e.clientX - opt.x, dy = e.clientY - opt.y, mv = (m) => { opt.x = m.clientX - dx; opt.y = m.clientY - dy; put(); }, up = () => { removeEventListener("pointermove", mv, true); removeEventListener("pointerup", up, true); save(); }; addEventListener("pointermove", mv, true); addEventListener("pointerup", up, true); });
+    r.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.side) { opt.side = b.dataset.side; opt.pin = null; } else if (b.dataset.t) opt[b.dataset.t] = !opt[b.dataset.t]; else if (b.dataset.a === "stop") return stop(); else { box.classList.toggle("c"); opt.moved = true; } sync(); save(); });
+    q(".t").addEventListener("pointerdown", (e) => { if (e.target.closest("button")) return; const dx = e.clientX - opt.x, dy = e.clientY - opt.y, mv = (m) => { opt.x = m.clientX - dx; opt.y = m.clientY - dy; put(); }, up = () => { removeEventListener("pointermove", mv, true); removeEventListener("pointerup", up, true); opt.moved = true; save(); }; addEventListener("pointermove", mv, true); addEventListener("pointerup", up, true); });
     for (const t of ["pointerdown", "mousedown", "click", "mouseup", "pointerup", "touchstart", "wheel"]) h.addEventListener(t, (e) => e.stopPropagation()); // a click on the panel is never a shot
+    let folded = false;
+    // until you put it somewhere yourself, sit in the corner that hides least of the table
+    const avoid = (l, t, ri, bo) => {
+      if (opt.moved) return;
+      if (folded) box.classList.remove("c");
+      const w = 216, k = box.offsetHeight, hides = ([x, y]) => Math.max(0, Math.min(x + w, ri) - Math.max(x, l)) * Math.max(0, Math.min(y + k, bo) - Math.max(y, t));
+      const X = [16, innerWidth - w - 16], Y = [16, innerHeight - k - 16], best = [[opt.x, opt.y], ...X.flatMap((x) => Y.map((y) => [x, y]))].reduce((a, b) => (hides(b) < hides(a) - 1 ? b : a));
+      [opt.x, opt.y] = best;
+      const full = hides(best) > 0.01 * (ri - l) * (bo - t); // no free corner: fold up
+      if (full) box.classList.add("c"); else if (folded) box.classList.remove("c");
+      folded = full; if (full && best[1] > 16) opt.y = innerHeight - box.offsetHeight - 16;
+      put();
+    };
     put(); sync();
-    return { h, put, names(n) { for (const k of ["solids", "stripes"]) q(`[data-side=${k}]`).textContent = n[k]; }, set(a, b, c, cls) { q(".m").textContent = a; q(".m").className = "m " + (cls || ""); q(".s").textContent = b; q(".f").textContent = c; } };
+    return { h, put, avoid, names(n) { for (const k of ["solids", "stripes"]) q(`[data-side=${k}]`).textContent = n[k]; }, set(a, b, c, cls) { q(".t span").textContent = box.classList.contains("c") ? a : "CuePilot"; q(".m").textContent = a; q(".m").className = "m " + (cls || ""); q(".s").textContent = b; q(".f").textContent = c; } };
   }
 
   // ----------------------------------------------------------- run
@@ -127,6 +142,7 @@ button[aria-pressed=true]{background:#1f7a48;border-color:#35e07a}.g{display:gri
     // Alt+click a ball to aim at that one; Alt+click the cloth to clear
     me.pick = (e) => { if (!e.altKey || !me.last?.table) return; const b = src.rect(), k = me.last.w / b.width; if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) return; e.preventDefault(); e.stopImmediatePropagation(); opt.pin = [(e.clientX - b.left) * k, (e.clientY - b.top) * k]; };
     addEventListener("pointerdown", me.pick, true);
+    const game = "game:" + location.host + location.pathname.slice(0, 80); me.known = store.get(game, null); // what earlier shots here taught
     try { me.eng = await host(); } catch (e) { pan.set("Can't start here", String(e.message || e), "", "no"); return; }
     let fps = 0, n = 0, t1 = performance.now();
     const tick = async () => {
@@ -142,11 +158,17 @@ button[aria-pressed=true]{background:#1f7a48;border-color:#35e07a}.g{display:gri
       try {
         const f = src.grab();
         if (f) {
-          const t = performance.now(), r = await me.eng.step(f, { side: opt.side, banks: opt.banks, pin: opt.pin });
+          const t = performance.now(), r = await me.eng.step(f, { side: opt.side, banks: opt.banks, pin: opt.pin, known: me.known });
+          if (r.learned) store.set(game, r.learned);
           if (run !== me) return;
           if (r.error) throw new Error(r.error);
           me.last = r; n++; if (performance.now() - t1 > 1000) { fps = Math.round((n * 1000) / (performance.now() - t1)); n = 0; t1 = performance.now(); }
           g.clearRect(0, 0, ov.width, ov.height); if (r.table) draw(g, r, ov.width / r.w, dpr);
+          if (r.table) { // once the table has settled somewhere new, get the panel off it
+            const z = b.width / r.w, X = r.table.map((q) => b.left + q[0] * z), Y = r.table.map((q) => b.top + q[1] * z), at = [Math.min(...X), Math.min(...Y), Math.max(...X), Math.max(...Y)];
+            const far = (o) => !o || at.some((v, i) => Math.abs(v - o[i]) > 12);
+            if (far(me.seen)) { me.seen = at; me.same = 0; } else if (++me.same === 8 && far(me.placed)) { me.placed = at; pan.avoid(...at); }
+          }
           const [a, c] = say(r); if (r.names) pan.names(r.names); pan.set(a, c, r.table ? `${r.left.solids} ${r.names.solids.toLowerCase()} · ${r.left.stripes} ${r.names.stripes.toLowerCase()} · ${fps}/s · ${Math.round(performance.now() - t)} ms` : "", r.status === "pot" ? "ok" : r.status === "scratch" || r.status === "wrong ball" ? "no" : "");
           window.dispatchEvent(new CustomEvent("cuepilot", { detail: TEST ? JSON.stringify(r) : null }));
         }

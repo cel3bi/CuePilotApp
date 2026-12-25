@@ -1,9 +1,11 @@
 # bench/games: pool games the detector has never seen
 
-Two test corpora. Both live in `bench/data/` (gitignored); only the code that makes the first one is in the repository.
-Do not tune the detector on them: they are here to answer "does it work on a board it does not know?".
+Data lives in `bench/data/` (gitignored); the code that makes it is here. The networks have never been trained on any of
+these games. The measuring rules after them were adjusted after looking at misses on every set here, so later scores
+flatter them. `snooker2019` was kept back the longest: its first score, before anything was changed for it, is in
+[ACCURACY.md](../../ACCURACY.md) next to the later one.
 
-## 1. Open-source games, exact labels (`bench/data/games/<name>/`)
+## Open-source games, exact labels (`bench/data/games/<name>/`)
 
 Each game runs from a local copy in a headless browser. The script sets a random layout and aim, takes a screenshot and
 reads the true positions from the game's own state.
@@ -24,7 +26,8 @@ cd Apps/Windows
 | `classic8` | henshmi/Classic-8-Ball-Pool | MIT | same art as `classic_pool.py`, other physics; a control |
 | `snooker2019` | Vhndaree/snooker | MIT | flat snooker, fixed 1366x768 canvas |
 
-The GPL game is only run, never copied from. Nothing from these projects is in this repository.
+The GPL game is only run, never copied from. No code or art from these projects is in this
+repository, apart from one screenshot of DiveWind's table in the userscript README.
 
 `common.py` holds the shared parts. Every run lowers itself to below-normal priority, waits if another run is active and
 closes its browser when it ends. The two 3D games draw on the graphics card; `BENCH_SOFTWARE_GL=1` draws them in

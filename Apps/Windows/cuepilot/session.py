@@ -137,7 +137,7 @@ class Session(threading.Thread):
             k = int(np.argmin(d)) if d else -1
             if k >= 0 and d[k] < 1.5 * board.R:
                 want = [k]
-        key = (o.side, o.banks, tuple(want), t.bounce_inset, t.contact,
+        key = (o.side, o.banks, tuple(want), t.bounce_inset, t.contact, t.rebound,
                tuple(np.round(np.array([c, *pts]) / t.R * 12).astype(int).ravel().tolist()))
         if key == self._shot_key:
             plan.shots, plan.paths = self.plan.shots, self.plan.paths
@@ -235,6 +235,7 @@ class Session(threading.Thread):
             p = self.profiles.setdefault(self.key, Profile())
             p.bounce_inset.extend(got["bounce_inset"])
             p.contact.extend(got["contact"])
+            p.rebound.extend(got["rebound"])
             self.an.leans = self.an.leans[-59:] + got["lean"]
             self.an.tilt = tilt_from(self.an.leans) or self.an.tilt
             p.lean = list(self.an.leans)
@@ -275,7 +276,7 @@ class Session(threading.Thread):
 
     def _run(self):
         o = self.opt
-        cap = Capture(self.target)
+        cap = self.cap = Capture(self.target)
         cap.start()
         threads = [threading.Thread(target=f, args=(cap,), daemon=True) for f in (self._board_loop, self._aim_loop)]
         for t in threads:
@@ -286,7 +287,7 @@ class Session(threading.Thread):
             ov.register_hotkey(i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord(k))
         smooth, learner = SnapAngle(), CursorAimLearner()
         stats = open(self.stats_path, "w") if self.stats_path else None
-        seen, last_aim, angle, src, drawn = 0, 0.0, None, None, 0
+        seen, last_aim, angle, src, drawn, shift = 0, 0.0, None, None, 0, 0
         t_start = t_fps = time.perf_counter()
         n_fps, fps, last_top = 0, 0, 0.0
         try:
@@ -319,18 +320,19 @@ class Session(threading.Thread):
                         if o.cursor:
                             learner.observe(pub.t_capture, cue_scr, sc.aim.angle, 3 * pub.R)
                         angle, src = smooth(sc.aim.angle, pub.t_capture), sc.aim.source
-                ang, by = None, src
+                        shift = 0 if sc.aim.shift is None else sc.aim.shift
+                ang, by, start = None, src, cue_img
                 if o.cursor and learner.mode is not None and math.hypot(cur[0] - cue_scr[0], cur[1] - cue_scr[1]) > 2 * pub.R:
                     ang, by = learner.angle(cue_scr, cur), "cursor-" + learner.mode
                 if ang is None and angle is not None and now - last_aim < 0.35:
-                    ang = angle
+                    ang, start = angle, cue_img + shift
                 plan, t = pub.plan, sc.table
                 ids = [i for i in range(len(sc.balls)) if i != sc.cue_index]
                 g = verdict = shot = turn = None
                 if ang is not None:
-                    g = build_guidance(t, cue_img, ang, [sc.balls[i].center for i in ids], pub.R, o.cue_bounces, o.object_bounces)
+                    g = build_guidance(t, start, ang, [sc.balls[i].center for i in ids], pub.R, o.cue_bounces, o.object_bounces)
                     verdict = judge(g.prediction, [ids.index(i) for i in plan.legal])
-                    tip = t.to_table(cue_img + 10 * np.array([math.cos(ang), math.sin(ang)])) - t.to_table(cue_img)
+                    tip = t.to_table(start + 10 * np.array([math.cos(ang), math.sin(ang)])) - t.to_table(start)
                     shot, turn = choose(plan.shots, tip)
                 elif plan.shots:
                     shot = plan.shots[0]
@@ -398,9 +400,9 @@ class Session(threading.Thread):
         if verdict is None:
             return self._say(tip.capitalize(), f"±{shot.margin:.1f}°" if shot else "", None, foot)
         if verdict == "scratch":
-            return self._say("Scratch", tip, False, foot)
+            return self._say("Scratch", "Easiest: " + tip if shot else tip, False, foot)
         if verdict == "wrong ball":
-            return self._say("Wrong ball first", tip, False, foot)
+            return self._say("Wrong ball first", "Easiest: " + tip if shot else tip, False, foot)
         if verdict == "pot":
             p = g.prediction
             return self._say("On target", f"{name(ids[p.target])} to {pocket_name(t, p.object_path.pocket)}", True, foot)

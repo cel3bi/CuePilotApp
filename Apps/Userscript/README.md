@@ -5,6 +5,10 @@ your shot on top, and shows the best pot for your side.
 
 It only looks at the picture. It doesn't read the game's variables, change
 the page's code, send anything anywhere, or move the mouse.
+![CuePilot in a browser game](docs/in-browser.jpg)
+
+The game in the picture is [DiveWind/billiards](https://github.com/DiveWind/billiards) (MIT).
+
 
 ## Install
 
@@ -32,7 +36,14 @@ games are often in a frame of their own.
 go back.
 
 White and yellow lines are your shot. They turn green when the ball will
-drop, and red when you'd hit the wrong ball first or scratch.
+drop, and red when you'd hit the wrong ball first or scratch. Lines get
+fainter after each cushion, where spin and speed start to matter.
+
+### It learns the game
+
+Games differ in how a ball comes off a cushion and how far apart two balls
+touch. The script watches your shots and corrects its lines after about
+three. What it learned is kept in Tampermonkey's storage, per game.
 
 ### If it says "This game blocks reading"
 
@@ -41,11 +52,17 @@ from reading the canvas. Press **Alt+Shift+C** and share the tab when the
 browser asks. This needs a recent Chrome or Edge. Otherwise use the
 [Windows app](../Windows/README.md), which reads the screen instead.
 
+### Where to use it
+
+Practice, against the computer, or on a table you share. Many online games
+don't allow aiming tools against other players and may ban accounts for it.
+
 ## Build and test
 
 ```powershell
 node build.mjs            # writes cuepilot.user.js
 node test/shots.mjs       # line model and shot picks against the Windows app
+node test/learn.mjs       # learning a game's bounce from made-up shots
 ```
 
 From `Apps/Windows`, with its test data in place:
@@ -61,6 +78,7 @@ From `Apps/Windows`, with its test data in place:
 | `src/boardnet.js` | Finds the table and reads it with the trained model |
 | `src/vision.js` | Sub-pixel cushions, balls, pockets and cue angle |
 | `src/shots.js`, `teams.js` | Line model, shot picks, sides |
+| `src/learn.js` | How this game's cushions and balls behave, from your shots |
 | `src/engine.js`, `page.js` | One frame in, lines out; page, panel and drawing |
 
 `kernel.wasm` is built with

@@ -61,8 +61,9 @@ def _match(pred: np.ndarray, truth: np.ndarray, tol: float):
 class Pred:
     """Normalised detector output."""
 
-    def __init__(self, quad=None, balls=(), cue=None, aim=None, R=None, ms=0.0, table=None, kinds=None):
+    def __init__(self, quad=None, balls=(), cue=None, aim=None, R=None, ms=0.0, table=None, kinds=None, start=None):
         self.kinds = kinds
+        self.start = start      # where the lines start, if not at the measured cue ball
         self.quad = quad
         self.balls = np.array(balls, float).reshape(-1, 2)
         self.cue = cue          # index into balls
@@ -83,14 +84,15 @@ def run_cuepilot(img) -> Pred:
     _an = _an or Analyzer(MODEL)
     _an.reset()                     # every frame is judged on its own
     if not os.environ.get("CUEPILOT_LEARN"):
-        _an.leans, _an.tilt = [], 0.0
+        _an.leans, _an.tilt, _an.offs, _an.centred = [], 0.0, [], False
     t = time.perf_counter()
     s = _an.analyze(img)
     ms = (time.perf_counter() - t) * 1000
     if s.table is None:
         return Pred(ms=ms)
     return Pred(s.table.corners_px, [b.center for b in s.balls], s.cue_index,
-                s.aim.angle if s.aim else None, _an.R, ms, s.table, [b.kind for b in s.balls])
+                s.aim.angle if s.aim else None, _an.R, ms, s.table, [b.kind for b in s.balls],
+                s.aim.start(s.cue_ball.center) if s.aim else None)
 
 
 _us = None
@@ -108,9 +110,10 @@ def run_userscript(img) -> Pred:
         return Pred(ms=r["ms"])
     t = table_from_quad(np.array(r["table"], float), r["R"])
     for k, p in zip(t.pockets, r["pockets"]):
-        k.center, k.radius, k.hole = np.array(p["t"], float), p["r"], p["hole"]
+        k.center, k.tip, k.hole = np.array(p["t"], float), p["tip"], p["hole"]
     return Pred(t.corners_px, [b["c"] for b in r["balls"]], r["cue"] if r["cue"] >= 0 else None,
-                r["aim"]["angle"] if r["aim"] else None, r["R"], r["ms"], t, [b["raw"] for b in r["balls"]])
+                r["aim"]["angle"] if r["aim"] else None, r["R"], r["ms"], t, [b["raw"] for b in r["balls"]],
+                r["aim"].get("start") if r["aim"] else None)
 
 
 def legacy_pred(rec: dict) -> Pred:
@@ -168,7 +171,7 @@ def score(lab: dict, p: Pred) -> dict:
     if PROFILE is not None:
         from cuepilot.calibrate import apply_profile
         apply_profile(p.table, PROFILE)
-    g = build_guidance(p.table, p.balls[p.cue], p.aim, objs, p.R or R_true)
+    g = build_guidance(p.table, p.balls[p.cue] if p.start is None else p.start, p.aim, objs, p.R or R_true)
     pr = g.prediction
     t = lab["truth"]
     # which truth ball is hit first
@@ -193,7 +196,9 @@ def score(lab: dict, p: Pred) -> dict:
         else:
             op = np.array(t["object_path_px"], float)
             tdir = op[1] - op[0]
-        r["object_deg"] = _dir_err(od, tdir)
+        # an object ball already against another ball has nowhere to go: its first direction says nothing
+        if not t.get("object_blocked") and (lab.get("source") == "classic-pool" or np.linalg.norm(tdir) > 0.5 * R_true):
+            r["object_deg"] = _dir_err(od, tdir)
     if "object_pocket" in t and t_hit is not None:
         got = pr.object_path.pocket if pr.object_path is not None and pred_hit_t == t_hit else None
         r["pot_true"], r["pot_pred"] = t["object_pocket"] is not None, got is not None
@@ -285,7 +290,8 @@ def main():
         from cuepilot.calibrate import load_profiles
         PROFILE = load_profiles().get(a.profile)
         print("profile", a.profile, None if PROFILE is None else
-              {"bounce_inset": PROFILE.value("bounce_inset", 1.0), "contact": PROFILE.value("contact", 2.0)})
+              {"bounce_inset": PROFILE.value("bounce_inset", 1.0), "contact": PROFILE.value("contact", 2.0),
+               "rebound": PROFILE.value("rebound", 1.0)})
     labels = sorted(glob.glob(os.path.join(a.dataset, "*.json")))
     if a.limit:
         labels = labels[: a.limit]

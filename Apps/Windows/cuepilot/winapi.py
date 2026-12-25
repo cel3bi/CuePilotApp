@@ -39,6 +39,13 @@ user32.GetDpiForWindow.restype = wt.UINT
 dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
 
 
+def stay_responsive() -> None:
+    """A notch above normal priority, so a busy PC doesn't make the lines lag."""
+    k = ctypes.windll.kernel32
+    k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.SetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()), 0x8000)
+
+
 def enable_per_monitor_dpi() -> str:
     """Must run before any window is created. Returns the mode in effect."""
     try:

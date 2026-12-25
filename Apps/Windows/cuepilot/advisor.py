@@ -11,10 +11,15 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .geometry import Table, predict_shot
+from .geometry import CLEAR, Table, predict_shot
 
 SIDES = ("open", "solids", "stripes", "any")
 MAX_CUT = 80.0
+MIN_MARGIN = 0.03       # degrees; finer than a mouse can aim, so not worth suggesting
+LATE = 0.95        # many games only notice a hit once the balls overlap a little...
+RISKY = 0.25       # ...so a pot that wouldn't survive that counts for less
+BLUR = 0.03        # how well a ball's place is known, in ball radii
+HAND = 0.15        # how well a hand aims, in degrees
 
 
 @dataclass
@@ -26,6 +31,7 @@ class Shot:
     cut: float                  # degrees
     margin: float               # degrees of aim error the shot forgives
     rail: str | None = None     # t/b/l/r for a one-rail bank
+    rank: float = 0.0           # margin, less if the shot is touchy
 
 
 @dataclass
@@ -73,16 +79,15 @@ def _clear(a, b, balls, skip, gap):
 
 def _pocket_target(table: Table, pk):
     """(mouth point, rough half opening for a ball centre, inward direction, widest entry)."""
-    c = np.asarray(pk.center, float)
-    mid = np.array([table.L / 2, table.W / 2])
+    a, b = np.array(table.jaws(pk), float)
+    c = (a + b) / 2                             # halfway between the cushion ends
     if pk.id[1] == "c":
-        n = np.array([0.0, 1.0 if c[1] < mid[1] else -1.0])
+        n = np.array([0.0, 1.0 if pk.id[0] == "t" else -1.0])
         limit = 62.0
     else:
-        n = np.array([1.0 if c[0] < mid[0] else -1.0, 1.0 if c[1] < mid[1] else -1.0]) / math.sqrt(2)
+        n = np.array([1.0 if pk.id[1] == "l" else -1.0, 1.0 if pk.id[0] == "t" else -1.0]) / math.sqrt(2)
         limit = 50.0
-    # aim into the mouth, not at the hole: a shallow line to the hole clips the jaw
-    return c + 0.8 * pk.radius * n, 0.6 * table.R, n, limit
+    return c, max(0.2 * table.R, float(np.hypot(*(b - a))) / 2 - CLEAR * table.R), n, limit
 
 
 def find_shots(table: Table, cue, balls, legal, banks: bool = True, limit: int = 8):
@@ -91,6 +96,7 @@ def find_shots(table: Table, cue, balls, legal, banks: bool = True, limit: int =
     R = table.R
     D = table.contact if table.contact is not None else 2 * R
     inset = table.bounce_inset if table.bounce_inset is not None else R
+    keep = table.rebound if table.rebound is not None else 1.0
     gap = 1.98 * R
     out = []
 
@@ -140,7 +146,7 @@ def find_shots(table: Table, cue, balls, legal, banks: bool = True, limit: int =
                 if abs(c[ax] - pos) < 3 * R:
                     continue  # pocket sits on that rail
                 m = c.copy()
-                m[ax] = 2 * pos - c[ax]
+                m[ax] = pos + (pos - c[ax]) / keep     # the pocket's mirror image, as this cushion sees it
 
                 def via(b, u, ax=ax, pos=pos):
                     if abs(u[ax]) < 1e-6:
@@ -158,9 +164,9 @@ def find_shots(table: Table, cue, balls, legal, banks: bool = True, limit: int =
     for s in out[: 2 * limit + 4]:
         if len(kept) >= limit:
             break
-        if _settle(table, cue, balls, s):
+        if _settle(table, cue, balls, s) and s.margin >= MIN_MARGIN:
             kept.append(s)
-    kept.sort(key=lambda s: -s.margin)
+    kept.sort(key=lambda s: -s.rank)
     return kept
 
 
@@ -186,10 +192,16 @@ def _settle(table, cue, balls, s: Shot, widest: float = 6.0) -> bool:
     s.angle += (ends[0] + ends[1]) / 2
     s.margin = math.degrees(ends[1] - ends[0]) / 2 * (0.6 if s.rail else 1.0)  # a rail adds error of its own
     D = table.contact if table.contact is not None else 2 * table.R
+    was, table.contact = table.contact, LATE * D
+    late = pots(s.angle)
+    table.contact = was
     d = np.array([math.cos(s.angle), math.sin(s.angle)])
     f = np.asarray(cue, float) - balls[s.target]
     b = float(f @ d)
     s.ghost = np.asarray(cue, float) + (-b - math.sqrt(max(b * b - float(f @ f) + D * D, 0.0))) * d
+    # up close, being a hair off on where the balls are matters more than the aim
+    near = math.degrees(BLUR * table.R / max(float(np.hypot(*(s.ghost - np.asarray(cue, float)))), 1e-6))
+    s.rank = s.margin * (1.0 if late else RISKY) / math.hypot(1.0, near / HAND)
     u = balls[s.target] - s.ghost
     s.cut = math.degrees(math.acos(float(np.clip(d @ u / max(np.hypot(*u), 1e-9), -1, 1))))
     return s.margin > 0.02
@@ -213,7 +225,7 @@ def choose(shots, aim):
         return None, None
     a = math.atan2(aim[1], aim[0])
     turn = lambda s: math.degrees(math.atan2(math.sin(s.angle - a), math.cos(s.angle - a)))
-    near = min((s for s in shots if s.margin >= 0.6 * shots[0].margin), key=lambda s: abs(turn(s)))
+    near = min((s for s in shots if s.rank >= 0.6 * shots[0].rank), key=lambda s: abs(turn(s)))
     s = near if abs(turn(near)) < 6 else shots[0]
     return s, turn(s)
 

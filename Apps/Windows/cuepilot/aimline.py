@@ -9,7 +9,7 @@ strongest sums gives the strip; its middle line is the aim.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -23,6 +23,7 @@ class Strip:
     score: float      # 0..1, share of the strip's length with both edges seen
     span: float       # px
     ahead: bool
+    far: float = 0.0  # px from the ball's centre to its far end
 
 
 PLANES = np.float32([(0.114, 0.587, 0.299), (-0.7, 0, 0.7)])      # grey, red minus blue
@@ -129,8 +130,8 @@ def _refine(img, c, d, n, R, ahead, reach, slop, k, e1, e2, sg):
             hit = (top > max(5.0, 0.35 * ref)) & (t < far)
             if hit.sum() < 8:
                 return None
-            # stop where the strip has clearly ended
-            miss = np.convolve((~hit).astype(float), np.ones(9) / 9, "valid")
+            # stop where the strip has clearly ended; the gaps in a dashed line are shorter
+            miss = np.convolve((~hit).astype(float), np.ones(13) / 13, "valid")
             on = np.nonzero(miss < 0.35)[0]           # the strip may start after a gap
             if len(on):
                 gone = np.nonzero(miss[on[0]:] > 0.8)[0]
@@ -156,7 +157,7 @@ def _refine(img, c, d, n, R, ahead, reach, slop, k, e1, e2, sg):
     a = math.atan2(*(d + m * n)[::-1]) + (0 if ahead else math.pi)
     near = (t >= tt[0]) & (t <= tt[-1])
     return Strip(math.atan2(math.sin(a), math.cos(a)), o_, abs((lines[1][0] - lines[0][0]) * tt.mean() + lines[1][1] - lines[0][1]),
-                 float(both[near].mean()), float(tt[-1] - tt[0]), ahead)
+                 float(both[near].mean()), float(tt[-1] - tt[0]), ahead, float(tt[-1]))
 
 
 def lean(c, angle, quad) -> float:
@@ -168,15 +169,71 @@ def lean(c, angle, quad) -> float:
     return math.cos(angle) * p[1] - math.sin(angle) * p[0]
 
 
-def fit_aim(img, c, R, hint, reach: float = 16.0, slop: float = 7.0, quad=None, tilt: float = 0.0, touching: bool = True):
+def dashed(s: Strip, R: float) -> bool:
+    """A thin broken line. That's a guide the game drew, never a stick, so it
+    always points away from the cue ball."""
+    return s.width < 0.3 * R and 0.35 < s.score < 0.75
+
+
+def ends_at_ball(s: Strip, c, R: float, balls) -> bool:
+    """A thin line from the cue ball that stops where a ball would touch the
+    first one in its way. That's a guide, so it points away from the cue ball."""
+    if s.width > 0.42 * R or s.far - s.span > 1.9 * R or not len(balls):
+        return False
+    u = np.array([math.cos(s.angle), math.sin(s.angle)]) * (1 if s.ahead else -1)
+    q = np.asarray(balls, float).reshape(-1, 2) - np.asarray(c, float)
+    x, y = q @ u, np.abs(q @ [-u[1], u[0]] - s.offset)
+    x = x[(x > 0) & (y < 1.95 * R)] - np.sqrt(4 * R * R - y[(x > 0) & (y < 1.95 * R)] ** 2)
+    return len(x) > 0 and -0.3 * R < x.min() - s.far < 1.8 * R
+
+
+def after_hit(s: Strip, c, R: float, balls) -> bool:
+    """With a ball touching the cue ball, a thin line through that ball's middle
+    shows where it goes, and a short one square to it shows where the cue ball
+    goes. Neither says how you're aiming."""
+    if s.width > 0.42 * R or not len(balls):
+        return False
+    u = np.array([math.cos(s.angle), math.sin(s.angle)]) * (1 if s.ahead else -1)
+    q = np.asarray(balls, float).reshape(-1, 2) - np.asarray(c, float)
+    x, y = q @ u, np.abs(q @ [-u[1], u[0]])
+    return bool(((np.hypot(x, y) < 2.3 * R) & ((x > 0) & (y < 0.35 * R) | (np.abs(x) < 0.25 * R) & (s.far < 6 * R))).any())
+
+
+def _turned(s: Strip) -> Strip:
+    a = s.angle + math.pi
+    return replace(s, angle=math.atan2(math.sin(a), math.cos(a)), ahead=not s.ahead)
+
+
+def over_rail(s: Strip, c, R: float, quad) -> bool:
+    """Does the strip run on past the cushion? A stick can; a guide drawn on
+    the table rarely does."""
+    if dashed(s, R):
+        return False
+    q = np.asarray(quad, float)
+    e = np.asarray(c, float) + (s.far if s.ahead else -s.far) * np.array([math.cos(s.angle), math.sin(s.angle)])
+    d = np.roll(q, -1, 0) - q
+    n = np.c_[d[:, 1], -d[:, 0]] / np.linalg.norm(d, axis=1)[:, None]
+    n *= np.where(((q.mean(0) - q) * n).sum(1) > 0, -1, 1)[:, None]          # outward
+    return bool((((e - q) * n).sum(1)).max() > 1.5 * R)
+
+
+def fit_aim(img, c, R, hint, reach: float = 16.0, slop: float = 7.0, quad=None, tilt: float = 0.0, touching: bool = True, balls=()):
     """(angle, source, score, guide strip, stick strip) or None.
     img: BGR; c: cue-ball centre; hint: rough angle; tilt: see lean();
-    touching: is a ball right against the cue ball?"""
+    touching: is a ball right against the cue ball? balls: centres of the others"""
     o = np.asarray(c, float)
-    a, b = _side(img, o, hint, R, True, reach, slop), _side(img, o, hint, R, False, reach, slop)
+    a, b = (s if s is None or not after_hit(s, o, R, balls) else None
+            for s in (_side(img, o, hint, R, True, reach, slop), _side(img, o, hint, R, False, reach, slop)))
     if a is None and b is None:
         return None
     wrap = lambda v: math.atan2(math.sin(v), math.cos(v))
+    # the hint was back to front?
+    if b is None and quad is not None and over_rail(a, o, R, quad):
+        a, b = None, _turned(a)
+    elif b is not None and dashed(b, R) and (a is None or a.width > 0.3 * R and strength(b, R) > 2):
+        a, b = _turned(b), None if a is None else _turned(a)
+    elif b is not None and (a is None or a.width > 1.3 * b.width) and ends_at_ball(b, o, R, balls) and not (quad is not None and over_rail(b, o, R, quad)):
+        a, b = _turned(b), None if a is None else _turned(a)
     stick = None if b is None else wrap(b.angle - (tilt * lean(o, b.angle, quad) if tilt and quad is not None else 0.0))
     if a is not None and b is not None:
         d = abs(math.degrees(wrap(stick - a.angle)))
@@ -203,17 +260,27 @@ def strength(s: Strip | None, R: float) -> float:
 def chosen(r, R: float) -> float:
     """Strength behind a fit_aim answer."""
     g, s = strength(r[3], R), strength(r[4], R)
-    return g if r[1] == "guide" else s if r[1] == "stick" else max(g, s)
+    return g if r[1] == "guide" else s if r[1] == "stick" else g + s
 
 
 def stick_beats(b: Strip, a: Strip, R: float) -> bool:
     return b.width > a.width and strength(b, R) > max(5.0, 0.6 * strength(a, R))
 
 
-def sweep(img, c, R, hint=None):
+def _printed(s: Strip, out, R: float, axis: float) -> bool:
+    """A thin line running straight through the ball, square to the table: the
+    head line, not an aim."""
+    t = math.degrees(s.angle - axis) % 90
+    return min(t, 90 - t) < 1 and s.width < 0.42 * R and any(
+        math.cos(q.angle - s.angle) < -0.9998 and abs(q.width - s.width) < 0.12 * R for _, q in out)
+
+
+def sweep(img, c, R, hint=None, quad=None, balls=()):
     """Look all the way round the ball for a stick or guide through its centre.
+    quad: the table's corners, to leave out lines printed on it.
     Returns (rough aim, strength) or None. The strip gives the line; which
-    way along it comes from the hint, or from the stick being the wider one."""
+    way along it comes from the stick lying over the rail or being the wider
+    one, or else from the hint."""
     o, cand, out = np.asarray(c, float), [], []
     for h in np.arange(0, 2 * math.pi, math.radians(12)):
         d = -np.array([math.cos(h), math.sin(h)])
@@ -222,15 +289,24 @@ def sweep(img, c, R, hint=None):
     cand.sort(key=lambda q: -q[0])
     for _, d, n, q in cand[:14]:
         s = _refine(img, o, d, n, R, False, 16.0, 7.0, *q)
-        if s is not None:
+        if s is not None and not after_hit(s, o, R, balls):
             out.append((strength(s, R), s))
+    if quad is not None:
+        axis = math.atan2(*(quad[1] - quad[0])[::-1])
+        out = [q for q in out if not _printed(q[1], out, R, axis)]
     if not out:
         return None
     v, s = max(out, key=lambda q: q[0])
+    if quad is not None:
+        w, k = max(((w, q) for w, q in out if w > max(5.0, 0.5 * v) and over_rail(q, o, R, quad)), key=lambda q: q[0], default=(0, None))
+        if k is not None:
+            return k.angle, w
     # a game may draw several thin lines from the ball; the stick is the thick one
     w, k = max(((w, q) for w, q in out if w > max(5.0, 0.5 * v)), key=lambda q: q[1].width, default=(v, s))
     if k.width > 0.42 * R and k.width > 1.3 * s.width:
         return k.angle, w
+    if dashed(s, R) or ends_at_ball(s, o, R, balls):
+        return s.angle + math.pi, v
     if hint is not None:
         return (s.angle if math.cos(s.angle - hint) > 0 else s.angle + math.pi), v
     if v < 5:
@@ -246,8 +322,32 @@ def good_guide(s: Strip | None, R: float) -> bool:
         return False
     if s.score > 0.8 and s.span > 10 * R and abs(s.offset) < 0.3 * R:
         return True
+    if dashed(s, R) and s.score > 0.45 and s.span > 8 * R and abs(s.offset) < 0.08 * R:
+        return True
+    if s.score > 0.9 and s.span > 5 * R and s.width < 0.42 * R and abs(s.offset) < 0.12 * R:      # short, but clean
+        return True
     # a faint beam exactly as wide as the ball
     return s.score > 0.33 and s.span > 4 * R and abs(s.width - 2 * R) < 0.1 * R and abs(s.offset) < 0.06 * R
+
+
+def on_guide(r, R: float) -> np.ndarray:
+    """How far to move the cue ball sideways so it sits on the game's own guide
+    line, for games where the line starts at the ball's true centre."""
+    g = r[3]
+    if r[1] == "stick" or not good_guide(g, R) or abs(g.offset) > 0.12 * R:
+        return np.zeros(2)
+    return g.offset * np.array([-math.sin(g.angle), math.cos(g.angle)])
+
+
+def guide_is_centred(seen) -> bool:
+    """seen: (lean, guide offset in R), one per place the ball has been. In 3D
+    games the guide lies below the balls and looks pushed to one side, more so
+    further from the middle; then the ball is the better measure. False until
+    there's enough to tell."""
+    q = np.array(seen, float).reshape(-1, 2)
+    if len(q) < 5 or np.abs(q[:, 0]).sum() < 0.4:
+        return False
+    return abs((q[:, 0] * q[:, 1]).sum() / (q[:, 0] ** 2).sum()) < 0.2
 
 
 def tilt_from(seen, least: int = 3) -> float:

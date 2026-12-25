@@ -13,26 +13,22 @@ import numpy as np
 
 POCKET_IDS = ("tl", "tc", "tr", "br", "bc", "bl")
 EPS = 1e-6
+CLEAR = 0.65            # a ball drops if its centre passes this many radii clear of both cushion ends
 
 
 @dataclass
 class Pocket:
     id: str
     center: np.ndarray  # table units
-    radius: float       # capture radius: the ball centre is gone once inside
+    tip: float          # where the cushion ends: along the nose, from the corner or from the middle of the opening
     detected: bool = False
     hole: float = 0.0   # radius of the drawn hole
 
 
-def capture_radius(hole: float, offset: float, R: float) -> float:
-    """Capture radius of a hole whose centre sits `offset` outside the nose line.
-
-    The cushion ends where the hole cuts the nose line (the jaw tips). A ball
-    centre runs R inside that line, and is lost from the point level with a
-    jaw tip, so the cushion can't reflect it inside the mouth.
-    """
-    tip = math.sqrt(max(hole * hole - offset * offset, (0.8 * R) ** 2))
-    return math.hypot(tip, R + offset)
+def tip_from_hole(hole: float, offset: float, R: float) -> float:
+    """Where the cushion ends if the hole, centred `offset` outside the nose
+    line, is what cuts it off."""
+    return math.sqrt(max(hole * hole - offset * offset, (0.8 * R) ** 2))
 
 
 @dataclass
@@ -45,6 +41,7 @@ class Table:
     corners_px: np.ndarray | None = None  # cushion-nose quad in image px (table order)
     bounce_inset: float | None = None     # where the centre reflects; None = R (pure geometry)
     contact: float | None = None          # centre distance at ball contact; None = 2R
+    rebound: float | None = None          # speed kept into a cushion next to along it; None = 1, a mirror
 
     def __post_init__(self) -> None:
         self.Hinv = np.linalg.inv(self.H)
@@ -54,6 +51,14 @@ class Table:
 
     def to_table(self, pts) -> np.ndarray:
         return apply_h(self.Hinv, pts)
+
+    def jaws(self, pk: Pocket) -> tuple:
+        """The two cushion ends either side of a pocket."""
+        y = 0.0 if pk.id[0] == "t" else float(self.W)
+        if pk.id[1] == "c":
+            return (self.L / 2 - pk.tip, y), (self.L / 2 + pk.tip, y)
+        x, a = (0.0, pk.tip) if pk.id[1] == "l" else (float(self.L), self.L - pk.tip)
+        return (float(a), y), (x, float(pk.tip if y == 0 else y - pk.tip))
 
     def px_per_unit(self, p) -> float:
         """Local image scale at table point p."""
@@ -86,7 +91,7 @@ def default_pockets(L: float, W: float, R: float) -> list[Pocket]:
     for k, v in pos.items():
         side = k[1] == "c"
         hole = (1.7 if side else 1.95) * R
-        out.append(Pocket(k, np.array(v, float), capture_radius(hole, side_off if side else corner_off, R), False, hole))
+        out.append(Pocket(k, np.array(v, float), tip_from_hole(hole, side_off if side else corner_off, R), False, hole))
     return out
 
 
@@ -107,6 +112,18 @@ def _ray_circle(px, py, dx, dy, cx, cy, r, slack: float = 0.0) -> float:
     return t if t > EPS else math.inf
 
 
+def _gate(px, py, dx, dy, a, b, clear: float) -> float:
+    """t where the path goes out between cushion ends a and b with room to
+    spare on both sides, inf if it doesn't."""
+    u = dx * (a[1] - py) - dy * (a[0] - px)
+    v = dx * (b[1] - py) - dy * (b[0] - px)
+    if u * v >= 0 or min(abs(u), abs(v)) < clear:
+        return math.inf
+    ex, ey = b[0] - a[0], b[1] - a[1]
+    t = ((a[0] - px) * ey - (a[1] - py) * ex) / (dx * ey - dy * ex)
+    return t if t > EPS else math.inf
+
+
 @dataclass
 class Trace:
     points: list            # polyline, table units
@@ -119,16 +136,18 @@ class Trace:
 
 
 def trace(table: Table, start, direction, obstacles=(), max_bounces: int = 3,
-          max_length: float | None = None, pocket_slack: float = 0.0) -> Trace:
+          max_length: float | None = None) -> Trace:
     """Follow a ball centre from `start` along `direction`.
 
     obstacles: sequence of ball centres (table units) the moving ball can hit.
-    Cushions reflect the centre off the lines R from the cushion nose.
+    Cushions turn the centre back at the lines R from the cushion nose, at a
+    mirror angle unless the game's own rebound has been learned.
     """
     # plain floats: the advisor calls this hundreds of times per board
     L, W, R = float(table.L), float(table.W), float(table.R)
     inset = float(table.bounce_inset) if table.bounce_inset is not None else R
     contact = float(table.contact) if table.contact is not None else 2 * R
+    keep = float(table.rebound) if table.rebound is not None else 1.0
     px, py = float(start[0]), float(start[1])
     dx, dy = float(direction[0]), float(direction[1])
     n = math.hypot(dx, dy)
@@ -138,7 +157,7 @@ def trace(table: Table, start, direction, obstacles=(), max_bounces: int = 3,
     dx, dy = dx / n, dy / n
     remaining = max_length if max_length is not None else 3.0 * L
     obs = [(float(o[0]), float(o[1])) for o in obstacles]
-    holes = [(float(k.center[0]), float(k.center[1]), float(k.radius) + pocket_slack) for k in table.pockets]
+    gates = [table.jaws(k) for k in table.pockets]
     bounces = 0
     for _ in range(max_bounces + 2):
         t_best, kind, idx = remaining, "length", None
@@ -146,14 +165,15 @@ def trace(table: Table, start, direction, obstacles=(), max_bounces: int = 3,
             t = _ray_circle(px, py, dx, dy, cx, cy, contact, 0.01 * contact)     # balls may start out touching
             if t < t_best:
                 t_best, kind, idx = t, "ball", i
-        for i, (cx, cy, r) in enumerate(holes):
-            t = _ray_circle(px, py, dx, dy, cx, cy, r)
-            if t < t_best:
-                t_best, kind, idx = t, "pocket", i
         tx = max(0.0, ((L - inset if dx > 0 else inset) - px) / dx) if abs(dx) > EPS else math.inf
         ty = max(0.0, ((W - inset if dy > 0 else inset) - py) / dy) if abs(dy) > EPS else math.inf
-        if min(tx, ty) < t_best:
-            t_best, kind = min(tx, ty), "wall"
+        wall = min(tx, ty)
+        if wall < t_best:
+            t_best, kind = wall, "wall"
+        for i, (a, b) in enumerate(gates):
+            t = _gate(px, py, dx, dy, a, b, CLEAR * R)
+            if t < wall + 2.5 * R and min(t, wall) <= t_best:         # no long slides along the cushion
+                t_best, kind, idx = min(t, wall), "pocket", i
         px, py = px + dx * t_best, py + dy * t_best
         q = np.array([px, py])
         pts.append(q)
@@ -168,9 +188,11 @@ def trace(table: Table, start, direction, obstacles=(), max_bounces: int = 3,
         if bounces >= max_bounces:
             return Trace(pts, "bounces", bounces=bounces)
         if tx <= ty + 1e-9:
-            dx = -dx
+            dx = -keep * dx
         if ty <= tx + 1e-9:
-            dy = -dy
+            dy = -keep * dy
+        n = math.hypot(dx, dy)
+        dx, dy = dx / n, dy / n
         remaining -= t_best
         bounces += 1
     return Trace(pts, "bounces", bounces=bounces)

@@ -45,7 +45,7 @@ def to_pred(r, rect, dpr) -> Pred:
     t = table_from_quad(np.array([f(p) for p in r["table"]]), r["R"] * k)
     for q, p in zip(t.pockets, r["pockets"]):
         z = k / t.px_per_unit((t.L / 2, t.W / 2)) if t.L else 1
-        q.center, q.radius, q.hole = t.to_table(f(p["c"])), p["r"] * z, p["hole"] * z
+        q.center, q.tip, q.hole = t.to_table(f(p["c"])), p["tip"] * z, p["hole"] * z
     return Pred(t.corners_px, [f(b["c"]) for b in r["balls"]], r["cue"] if r["cue"] >= 0 else None,
                 r["aim"]["angle"] if r["aim"] else None, r["R"] * k, r["ms"], t, [b["raw"] for b in r["balls"]])
 
@@ -53,17 +53,31 @@ def to_pred(r, rect, dpr) -> Pred:
 def run(name, n, seed, cfg):
     mod = importlib.import_module(f".games.{name}", __package__)
     cls = next(v for v in vars(mod).values() if isinstance(v, type) and issubclass(v, c.Bed) and v is not c.Bed)
-    bed = cls(viewport=cfg[:2], dpr=cfg[2])
-    rows, rng = [], np.random.default_rng(seed)
+    kw = cls.configs(cls)[0][3:]
+    bed = cls(viewport=cfg[:2], dpr=cfg[2], **(kw[0] if kw else {}))
+    rows, rng, late = [], np.random.default_rng(seed), 0
     os.makedirs(OUT, exist_ok=True)
     try:
-        bed.js(STUB)
+        js, shot = bed.js, bed.shot
+        js(STUB)
         bed.page.add_script_tag(path=os.path.join(US, "dist", "cuepilot.test.js"))
         bed.js("() => window.__cuepilot.toggle()")
         bed.page.wait_for_function("window.__cp.n > 1", timeout=120000)
         while len(rows) < n:
+            setup, bed.js, bed.shot = [], lambda *k: setup.append(k) or js(*k), lambda: seen.append(len(setup)) or shot()
+            seen = []
             s = bed.sample(rng)
+            bed.js, bed.shot = js, shot
             if s is None:
+                continue
+            setup = setup[:seen[0]]
+            for k in setup:                     # some games play the shot on the page itself: put the layout back
+                js(*k)
+            time.sleep(0.3)
+            if c.stale(bed.shot(), s[1]):
+                late += 1
+                if late > 3 * n:
+                    raise RuntimeError("the page does not draw what it was given")
                 continue
             n0 = bed.js("() => window.__cp.n")
             bed.page.wait_for_function(f"window.__cp.n >= {n0 + 4}", timeout=120000)
@@ -75,7 +89,7 @@ def run(name, n, seed, cfg):
         t = bed.js("() => window.__cp.t.slice(-60)")
         summ = summarize(rows)
         summ["per_second"] = round((len(t) - 1) * 1000 / max(t[-1] - t[0], 1), 1)
-        summ["page_errors"] = bed.errors[:3]
+        summ["page_errors"], summ["late"] = bed.errors[:3], late
         return summ
     finally:
         bed.close()
@@ -96,7 +110,7 @@ def main():
         res[g] = run(g, a.n, a.seed, (int(v[0]), int(v[1]), float(v[2])))
         s = res[g]
         print(g, f"{time.time() - t:.0f}s", {k: s[k] for k in ("table_found", "ball_recall", "ball_precision", "cue_ball_ok", "aim_found", "first_ball_all",
-                                                             "kind_ok", "per_second", "page_errors")}, "aim", s["aim_deg"], "ms", s["ms_per_frame"], flush=True)
+                                                             "kind_ok", "per_second", "late", "page_errors")}, "aim", s["aim_deg"], "ms", s["ms_per_frame"], flush=True)
     json.dump(res, open(os.path.join(OUT, "report.json"), "w"), indent=1)
 
 

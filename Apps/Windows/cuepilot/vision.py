@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from .geometry import Pocket, Table, capture_radius, default_pockets, table_from_quad
+from .geometry import Pocket, Table, default_pockets, table_from_quad, tip_from_hole
 
 # ----------------------------------------------------------------- models
 
@@ -46,6 +46,10 @@ class Aim:
     stick_tip: np.ndarray | None = None
     length: float = 0.0
     stick: float | None = None      # the stick's own angle, before any correction
+    shift: np.ndarray | None = None  # px from the measured cue ball to the line it runs on
+
+    def start(self, c) -> np.ndarray:
+        return np.asarray(c, float) + (0 if self.shift is None else self.shift)
 
 
 @dataclass
@@ -367,8 +371,58 @@ def detect_pockets(img: np.ndarray, table: Table, bright: float, start=None) -> 
             continue
         side = pk.id[1] == "c"
         off = max(0.0, -ctr_t[1], ctr_t[1] - W) if side else max(0.0, (max(-ctr_t[0], ctr_t[0] - L) + max(-ctr_t[1], ctr_t[1] - W)) / 2)
-        out.append(Pocket(pk.id, ctr_t, capture_radius(r_t, min(off, 0.95 * r_t), R), True, r_t))
+        out.append(Pocket(pk.id, ctr_t, tip_from_hole(r_t, min(off, 0.95 * r_t), R), True, r_t))
     table.pockets = out
+    find_jaws(img, table)
+
+
+def _cushion_end(c, d) -> float | None:
+    """c: colours (places, across, 3), the first three on the cloth side of the
+    nose and the rest on the cushion side, walking out of a pocket. The place
+    where the cushion starts, or None."""
+    bed, cush = np.median(c[:, :3], 1), np.median(c[:, 3:], 1)
+    far = d > 0.55 * d[-1]
+    look = np.median(cush[far], 0)
+    step = np.abs(look - np.median(bed[far], 0)).max()
+    if step < 12:                               # cushion and cloth look the same
+        return None
+    bad = np.flatnonzero(np.abs(cush - look).max(1) >= 0.5 * step)
+    # walk back towards the pocket; three wrong places in a row end the cushion
+    run = [k for k in bad if k + 2 < len(d) and k + 1 in bad and k + 2 in bad]
+    k = run[-1] + 3 if run else 0
+    return float(d[k]) if 0 < k < 0.55 * len(d) else None
+
+
+def find_jaws(img: np.ndarray, table: Table) -> None:
+    """Measure where the cushions end at each pocket (pocket.tip)."""
+    L, W, R = float(table.L), float(table.W), float(table.R)
+    across = np.array([-0.55, -0.4, -0.25, 0.2, 0.3, 0.4]) * R
+    seen = {k.id: [] for k in table.pockets}
+    for rail in "tblr":
+        long = rail in "tb"
+        n = np.array({"t": (0, -1), "b": (0, 1), "l": (-1, 0), "r": (1, 0)}[rail], float)
+        o = np.array({"t": (0, 0), "b": (0, W), "l": (0, 0), "r": (L, 0)}[rail], float)
+        u, size = np.array([1.0, 0.0] if long else [0.0, 1.0]), L if long else W
+        for at, way, pid in (((0, 1, rail + "l"), (L, -1, rail + "r"), (L / 2, -1, rail + "c"), (L / 2, 1, rail + "c")) if long
+                             else ((0, 1, "t" + rail), (W, -1, "b" + rail))):
+            d = np.arange(0, min(9 * R, size / 2 - 3 * R), 0.1 * R)
+            if len(d) < 30:
+                continue
+            p = table.to_img((o + (at + way * d[:, None, None]) * u + across[None, :, None] * n).reshape(-1, 2)).astype(np.float32).reshape(len(d), 6, 2)
+            v = _cushion_end(cv2.remap(img, p[..., 0], p[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32), d / R)
+            if v is not None:
+                seen[pid].append(v)
+    for side in (False, True):
+        P = [k for k in table.pockets if (k.id[1] == "c") == side]
+        every = [v for k in P for v in seen[k.id]]
+        hole = float(np.median([k.hole for k in P])) / R
+        usual = float(np.median(every)) if len(every) >= 2 + (not side) else None
+        for k in P:
+            if usual is None:                   # nothing to see: go by the hole
+                k.tip = min(k.tip, k.hole + 0.5 * R)
+                continue
+            v = float(np.mean(seen[k.id])) if len(seen[k.id]) == 2 else usual
+            k.tip = max(1.2, min(v if abs(v - usual) < 0.4 else usual, hole + 0.5)) * R
 
 
 @dataclass
@@ -1102,6 +1156,20 @@ def _rail_edges(img, a, b, n, long: bool, offs):
     return np.median(np.linalg.norm(v[:, 3:] - v[:, :-3], axis=2), axis=0)
 
 
+def rail_look(img, quad) -> np.ndarray:
+    """Colours on and just beside the four cushion lines."""
+    q = np.asarray(quad, float)
+    out = []
+    for i in range(4):
+        a, b = q[i], q[(i + 1) % 4]
+        n = np.array([a[1] - b[1], b[0] - a[0]]) / np.linalg.norm(b - a)
+        t = np.linspace(0.08, 0.92, 24)[:, None, None]
+        out.append((a + (b - a) * t + np.arange(-3.0, 3.5)[None, :, None] * n).transpose(1, 0, 2))
+    p = np.round(np.concatenate(out)).astype(int)              # (28 lines, 24 places)
+    h, w = img.shape[:2]
+    return img[np.clip(p[..., 1], 0, h - 1), np.clip(p[..., 0], 0, w - 1)].astype(np.int16)
+
+
 def fit_ball(img, c, r0):
     """(centre, radius, support, rms) of the round outline at c, or None."""
     h, w = img.shape[:2]
@@ -1114,6 +1182,86 @@ def fit_ball(img, c, r0):
     if f is None or np.hypot(*(f[0] + (x0, y0) - c)) >= 0.4 * r0:
         return None
     return f[0] + (x0, y0), f[1], f[2], f[3]
+
+
+def edge_radius(img, centers, R: float) -> float | None:
+    """Ball size over all balls: where the colour is halfway between ball and
+    cloth. (A circle fit settles on the steepest shading, a little inside.)"""
+    C = np.asarray(centers, float).reshape(-1, 2)
+    n, m = len(C), 48
+    if n == 0 or R < 3.5:
+        return None
+    th, k = np.arange(m) * 2 * np.pi / m, np.arange(0.72, 1.45, 0.02)
+    X = C[:, 0, None, None] + np.cos(th)[None, :, None] * k * R
+    Y = C[:, 1, None, None] + np.sin(th)[None, :, None] * k * R
+    v = cv2.remap(img, X.reshape(n * m, -1).astype(np.float32), Y.reshape(n * m, -1).astype(np.float32), cv2.INTER_LINEAR,
+                  borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+    out = v[:, k > 1.3]
+    bed = np.median(out, axis=1)
+    d = np.abs(v - bed[:, None]).max(2)
+    top = np.median(d[:, (k > 0.78) & (k < 0.92)], axis=1)
+    ok = (np.abs(out - bed[:, None]).max((1, 2)) < 22) & (top > 30)
+    near = np.stack([np.hypot(X[:, :, -1] - c[0], Y[:, :, -1] - c[1]) for c in C])       # rays that run towards another ball
+    near[np.arange(n), np.arange(n)] = np.inf
+    ok &= (near.min(0) > 1.5 * R).ravel()
+    r = np.full(n * m, np.nan)
+    for i in np.flatnonzero(ok):
+        j = np.flatnonzero(d[i] >= 0.5 * top[i])
+        if len(j) and j[-1] < len(k) - 1:
+            j = j[-1]
+            r[i] = k[j] + (d[i, j] - 0.5 * top[i]) / max(1e-6, d[i, j] - d[i, j + 1]) * 0.02
+    per = [np.nanmedian(q) for q in r.reshape(n, m) if np.isfinite(q).sum() >= 10]
+    e = float(np.median(per)) if per else 0.0
+    return e * R if 0.95 < e < 1.13 else None                # a ring drawn round the balls, or no clear edge
+
+
+def place_balls(img, centers, R: float):
+    """Exact ball centres, now that the ball size is known: slide a circle of
+    that size until it lies on the outline. The first steps go by colour more
+    than brightness, because a ball's shaded side can be as dark as its shadow
+    and a ring drawn round it brighter than either; the last one goes by
+    brightness, which is sharper."""
+    C0 = np.asarray(centers, float).reshape(-1, 2)
+    C, n, m = C0.copy(), len(C0), 64
+    if n == 0 or R < 3.5:
+        return C
+    a, K = (np.arange(m) + 0.5) * 2 * np.pi / m, 0.6 + 0.025 * np.arange(33)
+    U, h, i = np.c_[np.cos(a), np.sin(a)], max(1, int(round(0.7 / (0.025 * R)))), np.arange(n * m)
+    A = np.c_[U, np.ones(m)]
+    D = C[None] - C[:, None]
+    L = np.hypot(D[..., 0], D[..., 1])
+    near = (L > 0.5 * R) & (L < 2.35 * R)                    # no reading towards a ball that touches this one
+    free = ~(near[:, None] & (np.einsum("ijk,mk->imj", D / np.maximum(L, 1e-9)[..., None], U) > 0.93)).any(2)
+    for reach, colour in ((0.14, True), (0.08, True), (0.05, True), (0.04, False)):
+        x, y = [(C[:, k, None, None] + U[:, k][None, :, None] * K * R).reshape(n * m, -1).astype(np.float32) for k in (0, 1)]
+        v = cv2.remap(img, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        if colour:
+            v = 60 * np.log(v + 16)
+            mean = v.mean(2, keepdims=True)
+            v = np.concatenate([v - mean, 0.3 * mean], 2)
+        g = np.zeros(v.shape[:2], np.float32)
+        g[:, h:-h] = np.abs(v[:, 2 * h:] - v[:, :-2 * h]).sum(2)
+        s = g * np.exp(-0.5 * ((K - 1) / reach) ** 2)
+        j = np.clip(s.argmax(1), 1, len(K) - 2)
+        p, q, r = s[i, j - 1], s[i, j], s[i, j + 1]
+        off = ((K[j] + 0.025 * np.clip(0.5 * (p - r) / np.minimum(p - 2 * q + r, -1e-6), -1, 1) - 1) * R).reshape(n, m)
+        g = g[i, j].reshape(n, m)
+        w = np.minimum(1, g / np.maximum(30.0, np.median(g, 1))[:, None]) * (g > 18) * free
+        ok = (w > 0.3).sum(1) >= 20
+        if not ok.any():
+            break
+        k = w
+        for _ in range(5):
+            B = A[None] * k[..., None]
+            z = np.linalg.solve(B.transpose(0, 2, 1) @ B + np.diag([0.3, 0.3, m * (0.15 / (0.03 * R)) ** 2]),
+                                np.einsum("nmk,nm->nk", B, off * k)[..., None])[..., 0]
+            e = np.abs(off - z @ A.T)
+            t = np.array([np.median(e[b][w[b] > 0.3]) if ok[b] else 1.0 for b in range(n)])
+            k = w / np.maximum(1, e / (1.3 * np.maximum(0.1, 1.4826 * t))[:, None]) ** 1.5
+        to = C + z[:, :2]
+        ok &= np.hypot(*(to - C0).T) <= 0.4 * R
+        C[ok] = to[ok]
+    return C
 
 
 def _two_to_one(sides):
@@ -1169,14 +1317,15 @@ def settle_quad(img: np.ndarray, quad: np.ndarray, R: float):
     t = [math.atan2(d[1], d[0]) - s * i * math.pi / 2 for i, d in enumerate(dirs)]
     t = [t[0] + math.atan2(math.sin(x - t[0]), math.cos(x - t[0])) for x in t]
     best, flat, score = free, False, sum(q[2] for q in free)
-    if max(t) - min(t) < math.radians(5):
+    if max(t) - min(t) < math.radians(8):
         square = round(np.median(t) / (math.pi / 2)) * math.pi / 2
         tries = ([square] if abs(np.median(t) - square) < math.radians(2.5) else []) + t
-        for x in tries:
+        for j, x in enumerate(tries):
             r = [side(i, np.array([math.cos(x + s * i * math.pi / 2), math.sin(x + s * i * math.pi / 2)])) for i in range(4)]
             v, pick = _two_to_one(r)
             if v + (0.0 if flat else 0.25) > score:
-                best, flat, score = [(p, q[1]) for p, q in zip(pick, r)], True, v
+                # a table is rarely turned on screen, so a turned one has to be clearly better
+                best, flat, score = [(p, q[1]) for p, q in zip(pick, r)], True, v + (0.1 if j == 0 and len(tries) > 4 else 0.0)
     out = [_intersect((best[i - 1][0], best[i - 1][1]), (best[i][0], best[i][1])) for i in range(4)]
     if any(p is None for p in out):
         return quad, False
@@ -1270,6 +1419,34 @@ def refine_nose(img: np.ndarray, quad: np.ndarray, reach: float = 0.0055, turn: 
     return out if np.abs(out - quad).max() < 3 * d + 2 else quad
 
 
+def skip_lip(img: np.ndarray, quad: np.ndarray, R: float) -> np.ndarray:
+    """Some tables have a thin bright line drawn along the nose, and its outer
+    edge is the stronger one. The cloth stops at the inner edge."""
+    wide = 0.15 * R + 4
+    offs = np.arange(-wide - 3, 3.01, 0.5)
+    c, lines = quad.mean(0), []
+    for i in range(4):
+        a, b = quad[i], quad[(i + 1) % 4]
+        u = (b - a) / np.linalg.norm(b - a)
+        n = np.array([-u[1], u[0]])
+        n = -n if (c - a) @ n > 0 else n
+        ts = np.r_[np.linspace(0.12, 0.42, 14), np.linspace(0.58, 0.88, 14)] if i % 2 == 0 else np.linspace(0.2, 0.8, 24)
+        P = ((a + (b - a) * ts[:, None])[:, None] + offs[None, :, None] * n).astype(np.float32)
+        v = np.median(cv2.remap(img, P[..., 0], P[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32).mean(2), 0)
+        top = v[(offs >= -1.5) & (offs <= -0.5)].max()
+        bed, back = np.median(v[offs < -wide]), v[offs >= 1.5].min()
+        half, d = (top + bed) / 2, 0.0
+        if top - bed > 10 and top - back > 10:
+            k = int(np.argmax(np.where((offs >= -1.5) & (offs <= -0.5), v, -1)))      # above half, so the walk moves
+            while k > 0 and v[k] > half:
+                k -= 1
+            if offs[k] > -wide:
+                d = offs[k] + 0.5 * (half - v[k]) / (v[k + 1] - v[k])
+        lines.append((a + n * d, u))
+    out = [_intersect(lines[i - 1], lines[i]) for i in range(4)]
+    return quad if any(p is None for p in out) else np.array(out)
+
+
 @dataclass
 class Board:
     """One reading of the board. Never changed after it's made, so the aim
@@ -1285,6 +1462,8 @@ class Board:
     shape: tuple
     read: object = None
     sure: bool = False              # the hint was checked against the pixels
+    rails: np.ndarray | None = None # colours along the cushions, to notice the table moving
+    fitted: float = 0.0             # when the cushions were last measured
 
 
 class Analyzer:
@@ -1314,6 +1493,9 @@ class Analyzer:
         self.cue_patch = None
         self.tilt = 0.0                 # how far a raised stick's picture leans in this game, see aimline.lean
         self.leans: list = []
+        self.centred = False            # does the game's guide line start at the ball's centre? see aimline.guide_is_centred
+        self.offs: list = []
+        self.sizes: list = []           # ball size, every reading of this table
         self.lost = True                # no aim being followed right now: worth a thorough look
         self._rest = 0.0                # when the next one may start
 
@@ -1322,27 +1504,34 @@ class Analyzer:
         self._rest = 0.0
         self.fix = None
         self.R = None
+        self.sizes = []
         self.balls, self.cue = [], None
 
     # ------------------------------------------------------ trained model
     def read_board(self, img: np.ndarray) -> Board | None:
         """Read table, balls and rough aim. None if there's no board."""
         old = self.board if self.board is not None and self.board.shape == img.shape else None
-        rd = self.net.read(img, old.raw_quad, 2) if old is not None else None
+        rails = None if old is None else rail_look(img, old.table.corners_px)
+        # a moved cushion changes a whole line of these; a ball or the stick only part of one
+        still = old is not None and old.rails is not None and (np.abs(rails - old.rails).max(-1) > 20).mean(1).max() < 0.5
+        rd = self.net.read(img, old.raw_quad, 1 if still else 2) if old is not None else None
         if rd is None or rd.line_conf < 0.45:
             f = self.net.find(img)
             rd = self.net.read(img, f[0]) if f is not None else None
         if rd is None or rd.line_conf < 0.3 or (len(rd.balls) == 0 and len(rd.pockets) < 3):
             self.board = None
             return None
-        same = old is not None and np.abs(rd.quad - old.raw_quad).max() < 1.5
+        now = time.perf_counter()
+        same = still and now - old.fitted < 5 and \
+            np.abs(rd.quad - old.raw_quad).max() < 0.02 * np.linalg.norm(old.raw_quad[1] - old.raw_quad[0])
         # sub-pixel centres from the full-resolution outline
         r0 = float(np.median([b[1] for b in rd.balls])) if rd.balls else float(np.linalg.norm(rd.quad[1] - rd.quad[0])) / 45
         if same:
             table, raw = old.table, old.raw_quad
         else:
-            q, flat = settle_quad(img, rd.quad, r0)
-            table, raw = table_from_quad(refine_nose(img, q, turn=0.3 if flat else 1.5)), rd.quad
+            table, raw = table_from_quad(skip_lip(img, refine_nose(img, settle_quad(img, rd.quad, r0)[0]), r0)), rd.quad
+            if still and np.abs(table.corners_px - old.table.corners_px).max() < 1.0:      # looked again, nothing new
+                table, raw, same = old.table, old.raw_quad, True
         balls = []
         h, w = img.shape[:2]
         for c, r, kind, score, probs in rd.balls:
@@ -1353,15 +1542,19 @@ class Analyzer:
             b = Ball(c, r0, kind, float(probs[0]), float(probs[1]), 99.0, 0)
             if fit is not None:
                 b = Ball(fit[0], fit[1], kind, float(probs[0]), float(probs[1]), fit[3], fit[2])
-            if old is not None:                      # a ball lying still: average the jitter away
-                p = next((o.center for o in old.balls if np.hypot(*(o.center - b.center)) < max(0.8, 0.06 * r0)), None)
-                if p is not None:
-                    b.center = p + 0.4 * (b.center - p)
             balls.append(b)
         fitted = [b.radius for b in balls if b.fit_rms < 1.5]
         R = float(np.median(fitted)) if fitted else r0
+        if not same:
+            self.sizes = []
+        # the balls are one size: settle on the middle of what's been read so far
+        self.sizes = self.sizes[-39:] + [edge_radius(img, [b.center for b in balls], R) or R]
+        R = float(np.median(self.sizes))
         if same and abs(R / old.R - 1) < 0.02:
-            R = old.R
+            if abs(R / old.R - 1) > 0.002:
+                table.R = R / table.px_per_unit((table.L / 2, table.W / 2))
+            else:
+                R = old.R
         else:
             table.R = R / table.px_per_unit((table.L / 2, table.W / 2))
             seen = default_pockets(table.L, table.W, table.R)
@@ -1371,6 +1564,10 @@ class Analyzer:
                 if np.hypot(*(k.center - q)) < 2.5 * table.R:
                     k.center = q
             detect_pockets(img, table, float(np.median(img.sum(axis=2)[::16, ::16])), seen)
+        for b, c in zip(balls, place_balls(img, [b.center for b in balls], R)):
+            # a ball lying still: average the jitter away
+            p = None if old is None else next((o.center for o in old.balls if np.hypot(*(o.center - c)) < max(0.8, 0.06 * r0)), None)
+            b.center = c if p is None else p + 0.4 * (c - p)
         cue = next((i for i, b in enumerate(balls) if b.kind == "cue"), None)
         if self.teams is None:
             from .teams import Teams
@@ -1378,8 +1575,11 @@ class Analyzer:
         kinds = self.teams(img, balls)
         hint = rd.aim if rd.aim_conf > 0.4 else None
         if cue is not None and self.lost:
-            hint = self._rough_aim(img, balls[cue].center, R, hint, self.touching(balls, cue, R))
-        self.board = Board(table, raw, balls, cue, R, hint, kinds, self.teams.names, img.shape, rd, self.lost)
+            hint = self._rough_aim(img, balls[cue].center, R, hint, self.touching(balls, cue, R), table.corners_px,
+                                   [b.center for i, b in enumerate(balls) if i != cue])
+        self.board = Board(table, raw, balls, cue, R, hint, kinds, self.teams.names, img.shape, rd, self.lost,
+                           old.rails if same else rail_look(img, table.corners_px),
+                           old.fitted if same and now - old.fitted < 5 else now)
         self.R, self.balls, self.cue = R, balls, cue
         self.fix = TableFix(table, None, table.corners_px, [rd.line_conf], rd.line_conf)
         self.frame_shape = img.shape
@@ -1389,9 +1589,10 @@ class Analyzer:
         """Exact aim near a rough direction, or None if no line is there."""
         if hint is None or board.cue is None:
             return None
-        from .aimline import chosen, fit_aim, good_guide, lean, tilt_from
+        from .aimline import chosen, fit_aim, good_guide, guide_is_centred, lean, on_guide, tilt_from
         c, quad = board.balls[board.cue].center, board.table.corners_px
-        r = fit_aim(img, c, board.R, hint, slop=slop, quad=quad, tilt=self.tilt, touching=self.touching(board.balls, board.cue, board.R))
+        r = fit_aim(img, c, board.R, hint, slop=slop, quad=quad, tilt=self.tilt, touching=self.touching(board.balls, board.cue, board.R),
+                    balls=[b.center for i, b in enumerate(board.balls) if i != board.cue])
         if r is None or r[2] < 0.25 or chosen(r, board.R) < 1.8:
             return None
         angle, source, score, guide, stick = r
@@ -1401,7 +1602,12 @@ class Analyzer:
             if abs(d) < math.radians(4) and (not self.leans or abs(x - self.leans[-1][0]) > 0.01):
                 self.leans = self.leans[-59:] + [(x, d)]
                 self.tilt = tilt_from(self.leans) or self.tilt
-        return Aim(angle, source, score, stick=None if stick is None else stick.angle)
+        if source != "stick" and good_guide(guide, board.R):
+            p = np.asarray(c, float)
+            if all(np.hypot(*(p - q)) > 2 * board.R for q, _ in self.offs):          # one note per place the ball has been
+                self.offs = self.offs[-59:] + [(p, (lean(c, guide.angle, quad), guide.offset / board.R))]
+                self.centred = guide_is_centred([v for _, v in self.offs])
+        return Aim(angle, source, score, stick=None if stick is None else stick.angle, shift=on_guide(r, board.R) if self.centred else None)
 
     def find_aim(self, img, board: Board) -> Aim | None:
         """Exact aim from the board's rough one.
@@ -1412,28 +1618,28 @@ class Analyzer:
     def touching(balls, cue, R) -> bool:
         return any(i != cue and np.hypot(*(b.center - balls[cue].center)) < 2.5 * R for i, b in enumerate(balls))
 
-    def _rough_aim(self, img, c, R, hint, touching):
+    def _rough_aim(self, img, c, R, hint, touching, quad, others=()):
         """The model's rough aim, checked against the pixels. If no clear line
         runs that way, look all the way round the ball for one."""
         from .aimline import chosen, fit_aim, good_guide, sweep
         have = 0.0
         if hint is not None:
-            r = fit_aim(img, c, R, hint, touching=touching)
+            r = fit_aim(img, c, R, hint, quad=quad, touching=touching, balls=others)
             if r is not None:
                 have = chosen(r, R)
-                if have > 6 and (r[1] != "guide" or not touching and r[4] is not None and good_guide(r[3], R)):
+                if have > 6 and (r[1] != "guide" or not touching and good_guide(r[3], R)):
                     return r[0]
                 if r[1] == "guide":                         # could be the object ball's path; a stick settles it
                     have *= 0.5
         t = time.perf_counter()
         if t < self._rest:
             return hint
-        s = sweep(img, c, R, hint)
+        s = sweep(img, c, R, hint, quad, others)
         self._rest = 4 * time.perf_counter() - 3 * t                # a quarter of the time at most
         if s is None or s[1] <= have + 0.3:
             return hint
         if not touching:                                    # found a steeply raised stick? the guide may be a few degrees off it
-            r = fit_aim(img, c, R, s[0], slop=16.0, touching=False)
+            r = fit_aim(img, c, R, s[0], slop=16.0, touching=False, balls=others)
             if r is not None and r[1] == "guide" and good_guide(r[3], R):
                 return r[0]
         return s[0]

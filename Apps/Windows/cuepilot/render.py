@@ -20,6 +20,7 @@ POT = (90, 255, 90)
 GOOD = (122, 224, 53)
 BAD = (77, 77, 255)
 EDGE = (0, 0, 0)
+FADE = (1.0, 0.62, 0.36, 0.24)   # strength of the line before and after each cushion
 
 
 @dataclass
@@ -58,6 +59,26 @@ def _poly(img, pts, color, thick, edge=True):
     cv2.polylines(img, [pts], False, col, thick, cv2.LINE_AA, SHIFT)
 
 
+def _path(img, pts, bounces: int, color, thick, before: int = 0):
+    """A ball's path. Every cushion makes the rest of it fainter: spin and
+    speed change what a ball does after one, and the picture can't show them.
+    before: cushions already used up to get here."""
+    for k in range(bounces, -1, -1):
+        leg, f = pts[k:] if k == bounces else pts[k:k + 2], FADE[min(k + before, len(FADE) - 1)]
+        if len(leg) < 2:
+            continue
+        if f == 1.0:
+            _poly(img, leg, color, thick)
+        elif img.shape[2] == 4:                     # the overlay: premultiplied, so everything scales
+            a = (255 * f,)
+            cv2.polylines(img, [leg], False, tuple(f * v for v in EDGE) + a, thick + 2, cv2.LINE_AA, SHIFT)
+            cv2.polylines(img, [leg], False, tuple(f * v for v in color) + a, thick, cv2.LINE_AA, SHIFT)
+        else:
+            over = img.copy()
+            _poly(over, leg, color, thick)
+            cv2.addWeighted(over, f, img, 1 - f, 0, img)
+
+
 def _circle(img, c, r, color, thick, edge=True):
     a = (255,) if img.shape[2] == 4 else ()
     ci = tuple(int(v) for v in c)
@@ -87,17 +108,16 @@ def _dashed(img, pts, color, thick, dash=9.0, gap=7.0):
 def draw_advice(img, table: Table, scene, legal, shot, path, R_px: float, offset=(0, 0), thickness: int = 2) -> None:
     """Rings on the balls you may hit, and the suggested shot in dashed green."""
     off = np.asarray(offset, float)
-    thin = max(1, thickness - 1)
     for i in legal:
         _circle(img, np.round((scene.balls[i].center - off) * SCALE), R_px * 1.3, GOOD, 1)
     if shot is None:
         return
     cue = np.round((scene.cue_ball.center - off) * SCALE).astype(np.int32)
     ghost = _pts(table, [shot.ghost], off)[0]
-    _dashed(img, [cue, ghost], GOOD, thin)
-    _circle(img, ghost, R_px, GOOD, thin)
+    _dashed(img, [cue, ghost], GOOD, thickness)
+    _circle(img, ghost, R_px, GOOD, thickness)
     if path is not None and len(path) > 1:
-        _dashed(img, _pts(table, path, off), GOOD, thin)
+        _dashed(img, _pts(table, path, off), GOOD, thickness)
     pk = next(p for p in table.pockets if p.id == shot.pocket)
     _circle(img, _pts(table, [pk.center], off)[0], R_px * 1.5, GOOD, thickness)
 
@@ -113,12 +133,12 @@ def draw_guidance(img: np.ndarray, g: Guidance, offset=(0, 0), thickness: int = 
     foul = verdict in ("scratch", "wrong ball")
     aim_c = BAD if foul else AIM
     obj_c = BAD if foul else GOOD if verdict == "pot" else OBJECT
-    _poly(img, _pts(t, pr.cue.points, off), aim_c, thickness)
+    _path(img, _pts(t, pr.cue.points, off), pr.cue.bounces, aim_c, thickness)
     if pr.ghost is not None:
         gc = _pts(t, [pr.ghost], off)[0]
         _circle(img, gc, R_img, aim_c, thickness)
         if pr.object_path is not None:
-            _poly(img, _pts(t, pr.object_path.points, off), obj_c, thickness + 1)
+            _path(img, _pts(t, pr.object_path.points, off), pr.object_path.bounces, obj_c, thickness + 1, pr.cue.bounces)
             if pr.object_path.pocket:
                 pk = next(p for p in t.pockets if p.id == pr.object_path.pocket)
                 _circle(img, _pts(t, [pk.center], off)[0], R_img * 1.25, POT, thickness + 1)
@@ -130,7 +150,7 @@ def draw_guidance(img: np.ndarray, g: Guidance, offset=(0, 0), thickness: int = 
     if show_pockets:
         for pk in t.pockets:
             c = _pts(t, [pk.center], off)[0]
-            r = (pk.hole or pk.radius) * t.px_per_unit(pk.center)
+            r = pk.hole * t.px_per_unit(pk.center)
             _circle(img, c, r, (255, 0, 255) if pk.detected else (128, 0, 128), 1, edge=False)
 
 
@@ -152,6 +172,6 @@ def draw_debug(img: np.ndarray, scene, guidance: Guidance | None = None) -> np.n
         draw_guidance(out, guidance, show_pockets=True)
     else:
         for pk in t.pockets:
-            c = _pts(t, [pk.center], (0, 0))[0]
-            _circle(out, c, pk.radius * t.px_per_unit(pk.center), (255, 0, 255), 1, edge=False)
+            for p in _pts(t, np.array(t.jaws(pk)), (0, 0)):
+                _circle(out, p, 3, (255, 0, 255), 1, edge=False)
     return out

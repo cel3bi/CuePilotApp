@@ -41,7 +41,7 @@ def _analyze(args) -> int:
             if s.aim is not None and s.cue_ball is not None:
                 rec["aim"] = {"angle_deg": round(float(np.degrees(s.aim.angle)), 3), "source": s.aim.source}
                 objs = [b.center for i, b in enumerate(s.balls) if i != s.cue_index]
-                g = build_guidance(t, s.cue_ball.center, s.aim.angle, objs, a.R)
+                g = build_guidance(t, s.aim.start(s.cue_ball.center), s.aim.angle, objs, a.R)
         print(json.dumps(rec))
         name = os.path.splitext(os.path.basename(path))[0] + "_cuepilot.png"
         cv2.imwrite(os.path.join(args.out, name), draw_debug(img, s, g))
@@ -49,6 +49,9 @@ def _analyze(args) -> int:
 
 
 def main(argv=None) -> int:
+    for out in (sys.stdout, sys.stderr):        # a plain console can't show every sign; don't stop over it
+        if out is not None:
+            out.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(prog="cuepilot")
     sub = ap.add_subparsers(dest="cmd")
     a = sub.add_parser("analyze", help="analyze screenshots and write debug images")
@@ -79,6 +82,7 @@ def main(argv=None) -> int:
         return _analyze(args)
     from . import winapi
     winapi.enable_per_monitor_dpi()
+    winapi.stay_responsive()
     if args.cmd == "windows":
         for i, (_, rect, dpi) in enumerate(winapi.monitors(), 1):
             print(f"screen {i}    {rect}  {dpi * 100 // 96}%")

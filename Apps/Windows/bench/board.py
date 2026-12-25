@@ -29,6 +29,8 @@ def one(name, limit, rules, userscript):
         ev.MODEL = False
     run = ev.run_userscript if userscript else ev.run_cuepilot
     files = sorted(glob.glob(os.path.join(HERE, name, "*.json")))
+    if not files:
+        raise SystemExit(f"no frames in bench/data/{name}")
     rows = []
     for f in files[: limit] if limit else files:
         with open(f) as h:

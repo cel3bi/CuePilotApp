@@ -19,7 +19,10 @@ the full-resolution pixels.
 They've only ever seen generated pictures: random tables, cloths, rails,
 pockets, ball sets, cues, guide lines, camera tilts and screen clutter from
 `train/wild.py`, plus the two generators in `Apps/Windows/bench/synth`. No
-real game is in the training data, so every real game is a fair test.
+real game is in the training data. The measuring code after the networks was
+adjusted while looking at mistakes on the test games.
+[ACCURACY.md](../Apps/Windows/ACCURACY.md) says which scores were taken
+before a game had been looked at; those are the fair ones.
 
 ```powershell
 python make_data.py D:\frames                 # draw the pictures

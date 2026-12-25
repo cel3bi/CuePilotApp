@@ -6,11 +6,20 @@ guidance while the player remains in control.
 
 ## Windows
 
-CuePilot for Windows reads a pool game window on your PC and draws the shot
-over it live: aim line, ghost ball, object-ball path and cushion bounces. It
-learns each game's bounce and contact behaviour from your own shots. See
+CuePilot for Windows finds a pool table in a window, on a whole screen or in
+a box you draw, and draws the shot over it live: aim line, ghost ball,
+object-ball path and cushion bounces. Pick solids or stripes and it shows
+the easiest pot and how far to turn. It learns each game's bounce and
+contact behaviour from your own shots. See
 [Apps/Windows](Apps/Windows/README.md) for setup and
 [accuracy numbers](Apps/Windows/ACCURACY.md).
+
+## Browser
+
+The [userscript](Apps/Userscript/README.md) does the same inside a browser
+game with Tampermonkey, with nothing else to install. Both versions share
+one small [recognition model](Recognition/README.md) that isn't tied to any
+one game's look.
 
 ## Features
 
@@ -113,6 +122,8 @@ navigation and privacy journeys.
 | `Apps/iOS/AppIntents` | App Intents and Shortcuts |
 | `Apps/macOS/CuePilotMac` | ScreenCaptureKit capture and click-through overlay |
 | `Apps/Windows` | Windows app: window capture, detection, live overlay, benchmarks |
+| `Apps/Userscript` | The same engine as a Tampermonkey script |
+| `Recognition` | The shared table-reading model and its training code |
 | `Sources/CueVision` | Table, ball, cue, power, and UI-state analysis |
 | `Sources/CueGeometry` | Canonical coordinates and billiards geometry |
 | `Sources/CuePhysics` | Collision and trajectory modeling |

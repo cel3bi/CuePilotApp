@@ -115,7 +115,57 @@ def _white(img, c, r) -> bool:
     if len(p) == 0:
         return False
     hi, lo = p.max(1), p.min(1)
-    return bool(np.mean((hi > 130) & (lo > 0.68 * hi)) > 0.85)
+    return bool(np.mean((hi > 130) & (lo > 0.68 * hi)) > 0.8)
+
+
+def _pale(img, c, r) -> float:
+    """How far from any strong colour the ball is: the lowest channel, taken over its middle."""
+    x, y, k = int(round(c[0])), int(round(c[1])), max(1, int(0.55 * r))
+    p = img[max(0, y - k):y + k + 1, max(0, x - k):x + k + 1].reshape(-1, 3)
+    return float(np.median(p.min(1))) if len(p) else 0.0
+
+
+def _plain_rim(img, c, r) -> float:
+    """How much of the ball's outer part has no colour. A stripe seen end-on
+    is white in the middle too, but it has a coloured rim."""
+    a = np.arange(32) * 2 * np.pi / 32
+    q = np.concatenate([np.c_[c[0] + k * r * np.cos(a), c[1] + k * r * np.sin(a)] for k in (0.72, 0.82)])
+    p = img[np.clip(np.floor(q[:, 1] + 0.5).astype(int), 0, img.shape[0] - 1), np.clip(np.floor(q[:, 0] + 0.5).astype(int), 0, img.shape[1] - 1)].astype(float)
+    return float(np.mean(p.min(1) > 0.6 * p.max(1)))
+
+
+def _solid(img, c, r) -> bool:
+    """A white or cream ball rather than an empty ring with the cloth showing through."""
+    return _white(img, c, r) or _pale(img, c, r) > 110 and not _hollow(img, c, r)
+
+
+def _handle(img, cue, c, r) -> bool:
+    """One of the four arrows some games put round a cue ball you can move:
+    the same thing sits at all four corners."""
+    d = np.asarray(c, float) - cue
+    if not 1.5 * r < np.hypot(*d) < 4 * r:
+        return False
+    k = max(1, int(0.4 * r))
+    look = lambda p: np.median(img[max(0, int(p[1]) - k):int(p[1]) + k + 1, max(0, int(p[0]) - k):int(p[0]) + k + 1].reshape(-1, 3).astype(float), 0)
+    s = np.sign(d) * np.abs(d).mean()                   # the arrows sit on the diagonals
+    p = [look(cue + s * m + 0.5) for m in ((1, 1), (-1, 1), (1, -1), (-1, -1))]
+    bed = look(cue + (d / np.hypot(*d)) * 5 * r + 0.5)
+    return all(np.isfinite(q).all() and np.abs(q - p[0]).max() < 40 and np.abs(q - bed).max() > 24 for q in p)
+
+
+def _stick_end(img, cue, c, r, aim, bed) -> bool:
+    """The end of the stick, taken for a ball: it's behind the cue ball, and
+    the bed shows right beside it, where a ball would still be."""
+    d = np.asarray(c, float) - cue
+    n = np.hypot(*d)
+    if n < 1.2 * r or math.cos(math.atan2(-d[1], -d[0]) - aim) < math.cos(math.radians(14)):
+        return False
+    d /= n
+    s = np.array([-d[1], d[0]])
+    at = lambda a, b: img[int(np.clip(round(c[1] + r * (a * s[1] + b * d[1])), 0, img.shape[0] - 1)),
+                          int(np.clip(round(c[0] + r * (a * s[0] + b * d[0])), 0, img.shape[1] - 1))].astype(float)
+    near = [q for q in (at(a, 0) for a in (1.8, 2.3, -1.8, -2.3)) if np.abs(q - bed).max() < 60] or [bed]
+    return sum(min(np.abs(at(a, b) - q).max() for q in near) < 24 for a in (0.75, -0.75) for b in (-0.3, 0, 0.3)) >= 2
 
 
 def _hollow(img, c, r) -> bool:
@@ -168,7 +218,10 @@ def _split(img, out, got, M, Mi, o, heat, med):
         if f:
             c = min(f, key=lambda f: f[3])[0]
             out.balls[i], got[i] = (c, *b[1:]), (*hmap(M, [c])[0], got[i][2])
+    g = out.ghost
     for k in sorted(loose, key=lambda k: -H[k])[:40]:
+        if g is not None and g[1] > 0.5 and H[k] < 0.55 and np.hypot(*(P[k] - g[0])) < 0.6 * R and not _solid(img, P[k], R):       # the ghost ring, already known
+            continue
         q = min(out.balls, key=lambda b: np.hypot(*(b[0] - P[k])))[0]
         d = P[k] - q
         n = np.hypot(*d)
@@ -311,7 +364,7 @@ class BoardNet:
             med = float(np.median([g[2] for g in got]))
             g = out.ghost
             keep = [i for i, b in enumerate(out.balls) if got[i][2] > 0.72 * med and not (b[3] < 0.6 and _hollow(img, b[0], b[1])) and not (
-                g is not None and b[3] < 0.55 and b[3] < g[1] + 0.15 and np.hypot(*(b[0] - g[0])) < 0.5 * b[1])]
+                g is not None and b[3] < 0.55 and b[3] < g[1] + 0.15 and np.hypot(*(b[0] - g[0])) < 0.5 * b[1] and not _solid(img, b[0], b[1]))]
             out.balls, got = [out.balls[i] for i in keep], [got[i] for i in keep]
             _split(img, out, got, M, Mi, o, heat, med)
         # one cue ball: the most cue-like, if any ball is
@@ -337,10 +390,25 @@ class BoardNet:
                 ci = len(out.balls) - 1
             elif sum(pale) == 1:
                 ci = pale.index(True)
+            elif not any(pale):                                  # a cream cue ball: clearly the palest of them
+                v = [_pale(img, b[0], b[1]) for b in out.balls]
+                k = int(np.argmax(v))
+                if out.balls[k][4][0] > 0.05 and v[k] > 110 and v[k] > 1.35 * max(v[:k] + v[k + 1:], default=0):
+                    ci = k
             if ci is not None:
                 b = out.balls[ci]
                 out.balls[ci] = (b[0], b[1], "cue", b[3], b[4])
-        if ci is not None:
+        if ci is not None:                                       # is there a ball that's white all over instead?
+            rim = [_plain_rim(img, b[0], b[1]) for b in out.balls]
+            k = max((i for i, b in enumerate(out.balls) if _white(img, b[0], b[1])), key=lambda i: rim[i], default=ci)
+            if rim[k] > 0.9 and rim[ci] < 0.75:
+                b, w = out.balls[k], out.balls[ci]
+                out.balls[k] = (b[0], b[1], "cue", b[3], b[4])
+                out.balls[ci] = (w[0], w[1], KINDS[1 + int(w[4][1:].argmax())], w[3], w[4])
+                ci = k
+            q = out.balls[ci]
+            keep = [i for i, b in enumerate(out.balls) if i == ci or b[3] > 0.7 or not _handle(img, q[0], b[0], q[1])]
+            out.balls, got, ci = [out.balls[i] for i in keep], [got[i] for i in keep], keep.index(ci)
             c, r = hmap(M, [out.balls[ci][0]])[0], None
             c = (c + 0.5) / ST
             r = max(1.2, got[ci][2] / ST)
@@ -358,6 +426,12 @@ class BoardNet:
                     a = math.atan2(g[1], g[0])
                     if np.hypot(*g) > 2.5 * out.balls[ci][1] and abs(math.atan2(math.sin(a - out.aim), math.cos(a - out.aim))) < 0.6:
                         out.aim, out.aim_conf = a, max(out.aim_conf, out.ghost[1])
+                if out.aim_conf > 0.4:
+                    q = out.balls[ci]
+                    gx, gy = np.meshgrid((np.arange(12) + 0.5) / 12 * o.shape[2] * ST, (np.arange(8) + 0.5) / 8 * o.shape[1] * ST)
+                    p = np.round(hmap(Mi, np.c_[gx.ravel(), gy.ravel()])).astype(int)
+                    bed = np.median(img[np.clip(p[:, 1], 0, img.shape[0] - 1), np.clip(p[:, 0], 0, img.shape[1] - 1)].astype(float), 0)
+                    out.balls = [b for b in out.balls if b is q or b[3] > 0.78 or not _stick_end(img, q[0], b[0], b[1], out.aim, bed)]
         return out
 
     def __call__(self, img):

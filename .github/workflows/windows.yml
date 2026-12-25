@@ -32,4 +32,6 @@ jobs:
       - name: Test
         run: python -m pytest -q tests
       - name: Browser script matches the app
-        run: node ../Userscript/test/shots.mjs
+        run: |
+          node ../Userscript/test/shots.mjs
+          node ../Userscript/test/learn.mjs

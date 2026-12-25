@@ -176,14 +176,15 @@ def render_phone(seed: int, **ov):
         show_stick = ov.get("stick", rng.random() < 0.9 or not show_guide)
         gw = max(1, int(round(2.4 * k)))
         if show_guide:
-            if tr["ghost"] is not None:
+            spread = rng.uniform(3, 6) if tr["ghost"] is not None else 0
+            if tr["ghost"] is not None and len(tr["cue_path"]) == 2:         # a cushion first? the guide stops there
                 gh = to_img(tr["ghost"])
                 end = gh - d_i * R
                 _aa_line(img, c_i + d_i * R, end, (252, 252, 252), gw)
                 _aa_circle(img, gh, R, (252, 252, 252), gw)
                 o = to_img(objs[tr["first_hit"]])
                 nvec = unit(o - gh)
-                _aa_line(img, o + nvec * R, o + nvec * R * rng.uniform(3, 6), (252, 252, 252), gw)
+                _aa_line(img, o + nvec * R, o + nvec * R * spread, (252, 252, 252), gw)
                 if tr["cue_after_dir"] is not None:
                     t_i = np.array([tr["cue_after_dir"][1], tr["cue_after_dir"][0]])
                     _aa_line(img, gh + t_i * R, gh + t_i * R * 2.2, (252, 252, 252), gw)

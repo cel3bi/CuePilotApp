@@ -3,7 +3,7 @@
 import fs from "node:fs";
 const at = (p) => new URL(p, import.meta.url), txt = (p) => fs.readFileSync(at(p), "utf8"), b64 = (p) => fs.readFileSync(at(p)).toString("base64");
 const test = process.argv.includes("--test"), ver = JSON.parse(txt("package.json")).version, M = "../../Recognition/model/";
-const core = ["boardnet", "shots", "vision", "teams", "engine"].map((n) => txt(`src/${n}.js`)).join("\n");
+const core = ["boardnet", "shots", "vision", "teams", "learn", "engine"].map((n) => txt(`src/${n}.js`)).join("\n");
 const head = `// ==UserScript==
 // @name         CuePilot
 // @namespace    https://github.com/cel3bi/CuePilotApp

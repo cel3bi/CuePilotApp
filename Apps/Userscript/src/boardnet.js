@@ -177,7 +177,40 @@ const median = (a) => { a = a.slice().sort((x, y) => x - y); const n = a.length;
 function white(f, c, r) { // is a plain white ball there?
   const x = Math.round(c[0]), y = Math.round(c[1]), k = Math.max(1, Math.floor(0.55 * r)); let n = 0, w = 0;
   for (let j = Math.max(0, y - k); j <= Math.min(f.h - 1, y + k); j++) for (let i = Math.max(0, x - k); i <= Math.min(f.w - 1, x + k); i++) { const q = (j * f.w + i) * 4, a = f.data[q], b = f.data[q + 1], d = f.data[q + 2], hi = Math.max(a, b, d); n++; w += hi > 130 && Math.min(a, b, d) > 0.68 * hi; }
-  return n > 0 && w / n > 0.85;
+  return n > 0 && w / n > 0.8;
+}
+// How far from any strong colour the ball is: the lowest channel, taken over its middle.
+function palest(f, c, r) {
+  const x = Math.round(c[0]), y = Math.round(c[1]), k = Math.max(1, Math.floor(0.55 * r)), v = [];
+  for (let j = Math.max(0, y - k); j <= Math.min(f.h - 1, y + k); j++) for (let i = Math.max(0, x - k); i <= Math.min(f.w - 1, x + k); i++) { const q = (j * f.w + i) * 4; v.push(Math.min(f.data[q], f.data[q + 1], f.data[q + 2])); }
+  return v.length ? median(v) : 0;
+}
+// How much of the ball's outer part has no colour. A stripe seen end-on is white in the middle too, but it has a coloured rim.
+function plainRim(f, c, r) {
+  let n = 0;
+  for (const k of [0.72, 0.82]) for (let i = 0; i < 32; i++) {
+    const a = (2 * Math.PI * i) / 32, x = Math.min(f.w - 1, Math.max(0, Math.floor(c[0] + k * r * Math.cos(a) + 0.5))), y = Math.min(f.h - 1, Math.max(0, Math.floor(c[1] + k * r * Math.sin(a) + 0.5))), q = (y * f.w + x) * 4;
+    if (Math.min(f.data[q], f.data[q + 1], f.data[q + 2]) > 0.6 * Math.max(f.data[q], f.data[q + 1], f.data[q + 2])) n++;
+  }
+  return n / 64;
+}
+// A white or cream ball rather than an empty ring with the cloth showing through.
+const solid = (f, c, r) => white(f, c, r) || (palest(f, c, r) > 110 && !hollow(f, c, r));
+// One of the four arrows some games put round a cue ball you can move: the same thing sits at all four corners.
+function handle(f, cue, c, r) {
+  const d = [c[0] - cue[0], c[1] - cue[1]], n = Math.hypot(d[0], d[1]); if (!(n > 1.5 * r && n < 4 * r)) return false;
+  const k = Math.max(1, Math.floor(0.4 * r)), look = (x, y) => { const o = [[], [], []]; x = Math.trunc(x + 0.5); y = Math.trunc(y + 0.5); for (let j = Math.max(0, y - k); j <= Math.min(f.h - 1, y + k); j++) for (let i = Math.max(0, x - k); i <= Math.min(f.w - 1, x + k); i++) for (let q = 0; q < 3; q++) o[q].push(f.data[(j * f.w + i) * 4 + q]); return o[0].length ? o.map(median) : null; };
+  const m = (Math.abs(d[0]) + Math.abs(d[1])) / 2, P = [[1, 1], [-1, 1], [1, -1], [-1, -1]].map(([a, b]) => look(cue[0] + Math.sign(d[0]) * m * a, cue[1] + Math.sign(d[1]) * m * b)), bed = look(cue[0] + (d[0] / n) * 5 * r, cue[1] + (d[1] / n) * 5 * r), gap = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+  return !!bed && P.every((q) => q && gap(q, P[0]) < 40 && gap(q, bed) > 24);
+}
+// The end of the stick, taken for a ball: it's behind the cue ball, and the bed shows right beside it, where a ball would still be.
+function stickEnd(f, cue, c, r, aim, bed) {
+  let d = [c[0] - cue[0], c[1] - cue[1]]; const n = Math.hypot(d[0], d[1]); if (n < 1.2 * r || Math.cos(Math.atan2(-d[1], -d[0]) - aim) < Math.cos((14 * Math.PI) / 180)) return false;
+  d = [d[0] / n, d[1] / n]; const s = [-d[1], d[0]], lim = (v, m) => Math.max(0, Math.min(m - 1, Math.round(v)));
+  const at = (a, b) => { const q = (lim(c[1] + r * (a * s[1] + b * d[1]), f.h) * f.w + lim(c[0] + r * (a * s[0] + b * d[0]), f.w)) * 4; return [f.data[q], f.data[q + 1], f.data[q + 2]]; }, gap = (p, q) => Math.max(Math.abs(p[0] - q[0]), Math.abs(p[1] - q[1]), Math.abs(p[2] - q[2]));
+  let near = [1.8, 2.3, -1.8, -2.3].map((a) => at(a, 0)).filter((q) => gap(q, bed) < 60); if (!near.length) near = [bed];
+  let k = 0; for (const a of [0.75, -0.75]) for (const b of [-0.3, 0, 0.3]) { const p = at(a, b); k += near.some((q) => gap(p, q) < 24); }
+  return k >= 2;
 }
 function hollow(f, c, r) { // same colour inside as around it: a ring drawn on the cloth, not a ball
   const k = Math.ceil(1.8 * r), x = Math.round(c[0]), y = Math.round(c[1]), A = [[], [], []], B = [[], [], []];
@@ -260,6 +293,7 @@ class BoardNet {
       if (q) { b.c = q.c; [b.u, b.v] = hm(M, q.c[0], q.c[1]); }
     }
     for (const p of loose.sort((a, b) => b.h - a.h).slice(0, 40)) {
+      if (out.ghost && out.ghost.score > 0.5 && p.h < 0.55 && len(p.c, out.ghost.c) < 0.6 * R && !solid(f, p.c, R)) continue; // the ghost ring, already known
       const q = out.balls.reduce((a, b) => (len(b.c, p.c) < len(a.c, p.c) ? b : a)).c, n = len(p.c, q), d = [(p.c[0] - q[0]) / n, (p.c[1] - q[1]) / n]; if (n < 1.2 * R) continue;
       const t = [...(n < 2.6 * R ? [[q[0] + d[0] * 2.03 * R, q[1] + d[1] * 2.03 * R], [p.c[0] + 0.4 * R * d[0], p.c[1] + 0.4 * R * d[1]]] : []), p.c].map(look).filter((g) => g && clear(g.c) && !hollow(f, g.c, g.r)).sort((a, b) => a.rms - b.rms)[0];
       if (!t) continue;
@@ -287,7 +321,7 @@ class BoardNet {
     }
     // printed spots are smaller than the balls; a game's own ghost ring isn't a ball
     const med = median(out.balls.map((b) => b.ur)), gh = out.ghost;
-    out.balls = out.balls.filter((b) => b.ur > 0.72 * med && !(b.score < 0.6 && hollow(f, b.c, b.r)) && !(gh && b.score < 0.55 && b.score < gh.score + 0.15 && len(b.c, gh.c) < 0.5 * b.r));
+    out.balls = out.balls.filter((b) => b.ur > 0.72 * med && !(b.score < 0.6 && hollow(f, b.c, b.r)) && !(gh && b.score < 0.55 && b.score < gh.score + 0.15 && len(b.c, gh.c) < 0.5 * b.r && !solid(f, b.c, b.r)));
     if (out.balls.length) this._split(f, out, o, M, I, med);
     const cues = out.balls.filter((b) => b.kind === "cue"), cueish = (b) => b.p[0] * b.score + 0.5 * white(f, b.c, b.r); let cue = cues.sort((a, b) => cueish(b) - cueish(a))[0];
     for (const b of cues) if (b !== cue) { const q = b.p.slice(1); b.kind = KINDS[1 + q.indexOf(Math.max(...q))]; }
@@ -299,15 +333,28 @@ class BoardNet {
         const q = hm(M, gh.c[0], gh.c[1]);
         out.balls.push((cue = { c: gh.c, r, score: gh.score, p: [1, 0, 0, 0], u: q[0], v: q[1], ur: med }));
       } else if (pale.length === 1) cue = pale[0];
+      else if (!pale.length) { // a cream cue ball: clearly the palest of them
+        const v = out.balls.map((b) => [palest(f, b.c, b.r), b]).sort((a, b) => b[0] - a[0]);
+        if (v[0][1].p[0] > 0.05 && v[0][0] > 110 && v[0][0] > 1.35 * (v[1] ? v[1][0] : 0)) cue = v[0][1];
+      }
       if (cue) cue.kind = "cue";
     }
     if (cue) {
+      if (plainRim(f, cue.c, cue.r) < 0.75) { // is there a ball that's white all over instead?
+        const k = out.balls.filter((b) => b !== cue && white(f, b.c, b.r)).map((b) => [plainRim(f, b.c, b.r), b]).sort((a, b) => b[0] - a[0])[0];
+        if (k && k[0] > 0.9) { const q = cue.p.slice(1); cue.kind = KINDS[1 + q.indexOf(Math.max(...q))]; cue = k[1]; cue.kind = "cue"; }
+      }
+      out.balls = out.balls.filter((b) => b === cue || b.score > 0.7 || !handle(f, cue.c, b.c, cue.r));
       const cx = (cue.u + 0.5) / ST, cy = (cue.v + 0.5) / ST, r = Math.max(1.2, cue.ur / ST); let n = 0, seen = 0, vx = 0, vy = 0;
       for (let y = Math.max(0, Math.floor(cy - r - 1)); y < Math.min(o.H, cy + r + 1); y++) for (let x = Math.max(0, Math.floor(cx - r - 1)); x < Math.min(o.W, cx + r + 1); x++)
         if ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2 <= r * r) { n++; seen += sig(o.at(16, y, x)); vx += o.at(14, y, x); vy += o.at(15, y, x); }
       const t = hyp(vx, vy);
       if (n && t > 1e-6) { const a = hm(I, cue.u + (3 * vx) / t, cue.v + (3 * vy) / t), b = hm(I, cue.u - (3 * vx) / t, cue.v - (3 * vy) / t); out.aim = Math.atan2(a[1] - b[1], a[0] - b[0]); out.aimConf = seen / n;
         if (gh && gh.score > 0.45) { const q = Math.atan2(gh.c[1] - cue.c[1], gh.c[0] - cue.c[0]), e = q - out.aim; if (len(gh.c, cue.c) > 2.5 * cue.r && Math.abs(Math.atan2(Math.sin(e), Math.cos(e))) < 0.6) { out.aim = q; out.aimConf = Math.max(out.aimConf, gh.score); } } // the game's ghost ball pins it down
+        if (out.aimConf > 0.4) {
+          const bed = [[], [], []]; for (let y = 0; y < 8; y++) for (let x = 0; x < 12; x++) { const c = hm(I, ((x + 0.5) / 12) * o.W * ST, ((y + 0.5) / 8) * o.H * ST), q = (Math.max(0, Math.min(f.h - 1, Math.round(c[1]))) * f.w + Math.max(0, Math.min(f.w - 1, Math.round(c[0])))) * 4; for (let k = 0; k < 3; k++) bed[k].push(f.data[q + k]); }
+          const m = bed.map(median); out.balls = out.balls.filter((b) => b === cue || b.score > 0.78 || !stickEnd(f, cue.c, b.c, b.r, out.aim, m));
+        }
       }
     }
     out.cue = cue || null;

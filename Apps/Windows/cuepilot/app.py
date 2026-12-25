@@ -49,7 +49,7 @@ def run_live(args) -> int:
         print("no pool table on screen")
         return 2
     print(f"watching {target.name}")
-    print("Ctrl+Alt+H show/hide, Ctrl+Alt+Q quit")
+    print("Ctrl+Alt+  1 open  2 solids  3 stripes  4 any  T aim for the ball under the mouse  B best shot  H hide  Q quit")
     s = Session(target, options(args), stats=args.stats, seconds=args.seconds)
     s.start()
     last = None
