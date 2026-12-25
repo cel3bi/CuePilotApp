@@ -5,10 +5,10 @@ your shot on top, and shows the best pot for your side.
 
 It only looks at the picture. It doesn't read the game's variables, change
 the page's code, send anything anywhere, or move the mouse.
+
 ![CuePilot in a browser game](docs/in-browser.jpg)
 
 The game in the picture is [DiveWind/billiards](https://github.com/DiveWind/billiards) (MIT).
-
 
 ## Install
 
