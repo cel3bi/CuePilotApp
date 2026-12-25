@@ -20,6 +20,19 @@ All notable changes to CuePilot are documented here. The format follows
 - Local calibration, session, diagnostics, App Intents, privacy manifests, and
   deterministic test coverage.
 - Original application icon and interface assets.
+- CuePilot for Windows: watches a window, a whole screen or a box, finds the
+  table by itself, and draws the shot over it live.
+- A Tampermonkey userscript that does the same inside browser games.
+- A small recognition model that reads tables it hasn't seen before, trained
+  only on generated pictures.
+- Side picker, best-shot suggestions, one-rail banks and shots for a chosen
+  ball in both versions.
+- Pockets measured from where the cushions end, so suggested pots use the
+  real opening.
+- Both versions learn how each game's cushions and balls behave from the
+  shots you play.
+- Benchmarks on eight open-source pool games, with answers taken from each
+  game's own state.
 
 ### Fixed
 
